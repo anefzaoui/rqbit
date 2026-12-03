@@ -57,6 +57,11 @@ pub struct ListenerOptions {
     pub announce_port: Option<u16>,
     pub ipv4_only: bool,
     pub max_pending_incoming_handshake_checks: usize,
+    /// With [`ListenerMode::TcpAndUtp`]: fail to start when uTP can't bind its UDP socket, even
+    /// though TCP is listening (by default the session goes on over TCP alone). A caller that
+    /// picked the port itself can then pick another, rather than run without uTP: the port it
+    /// found free for UDP may have been taken in the moment before this bind.
+    pub require_utp: bool,
 }
 
 impl Default for ListenerOptions {
@@ -70,6 +75,7 @@ impl Default for ListenerOptions {
             announce_port: None,
             ipv4_only: false,
             max_pending_incoming_handshake_checks: DEFAULT_MAX_PENDING_INCOMING_HANDSHAKE_CHECKS,
+            require_utp: false,
         }
     }
 }
@@ -133,7 +139,7 @@ impl ListenerOptions {
                     );
                     Some(sock)
                 }
-                Err(e) if tcp_socket.is_some() => {
+                Err(e) if tcp_socket.is_some() && !self.require_utp => {
                     // If we listen over TCP, it's not a fatal error if we can't listen over uTP.
                     tracing::error!("Error listening on UDP {listen_addr:?}: {e:#}");
                     None
