@@ -347,7 +347,16 @@ impl PieceTracker {
         file_infos: &FileInfos,
         new_only_files: &HashSet<usize>,
     ) -> anyhow::Result<crate::chunk_tracker::HaveNeededSelected> {
-        self.chunks.update_only_files(file_infos, new_only_files)
+        let hns = self.chunks.update_only_files(file_infos, new_only_files)?;
+        // A piece in flight that no file chosen now needs is dropped: the chunks of it still
+        // on their way are then let go unwritten ("in-flight piece not found"), as for a piece
+        // stolen or done by another peer. Kept, they went on into the file just unticked. Its
+        // chunks already in count again from the start if its file is chosen again
+        // (`ChunkTracker::update_only_files` marks it broken then).
+        let selected = self.chunks.get_selected_pieces();
+        self.inflight
+            .retain(|piece, _| selected.get(piece.get() as usize).is_some_and(|b| *b));
+        Ok(hns)
     }
 
     /// Flush the have pieces bitfield to disk.
