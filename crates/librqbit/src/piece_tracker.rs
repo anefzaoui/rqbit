@@ -159,7 +159,9 @@ impl PieceTracker {
             }
         }
 
-        // Then the queued pieces, in the torrent's order.
+        // Then the queued pieces, in the torrent's order: among those this peer has, only the
+        // ones of the highest file priority it has any of (they come first: files are in
+        // priority order); a lower priority waits until no peer can give a higher one.
         // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
         let first_and_last_first = match req.order {
             crate::PieceOrder::InOrder {
@@ -167,37 +169,29 @@ impl PieceTracker {
             } => first_and_last_first,
             crate::PieceOrder::RarestFirst => false,
         };
-        let queued: Vec<_> = self
+        let mut have = self
             .chunks
             .iter_queued_pieces(req.file_priorities, req.file_infos, first_and_last_first)
+            .filter(|(_, p)| (req.peer_has_piece)(*p))
+            .peekable();
+        let top = have.peek().map(|(level, _)| *level);
+        let queued: Vec<ValidPieceIndex> = have
+            .take_while(|(level, _)| Some(*level) == top)
+            .map(|(_, p)| p)
             .collect();
 
         let chosen = match (req.order, req.availability) {
-            // The one the fewest peers have, among those this peer has.
-            (crate::PieceOrder::RarestFirst, Some(availability)) => queued
-                .into_iter()
-                .filter(|p| (req.peer_has_piece)(*p))
-                .min_by_key(|p| {
+            // The one the fewest peers have.
+            (crate::PieceOrder::RarestFirst, Some(availability)) => {
+                queued.into_iter().min_by_key(|p| {
                     (
                         availability.get(*p),
                         crate::piece_order::tie_break(*p, req.seed),
                     )
-                }),
-            _ => {
-                let mut have = queued.into_iter().filter(|p| (req.peer_has_piece)(*p));
-                // The `skip`-th it has, else the last one (near the end, nothing is left to
-                // skip to).
-                let mut last = None;
-                let mut picked = None;
-                for (i, p) in have.by_ref().enumerate() {
-                    last = Some(p);
-                    if i == req.skip {
-                        picked = Some(p);
-                        break;
-                    }
-                }
-                picked.or(last)
+                })
             }
+            // The `skip`-th, else the last one (near the end, nothing is left to skip to).
+            _ => queued.get(req.skip).or(queued.last()).copied(),
         };
         if let Some(piece) = chosen {
             return self.reserve_piece(piece, req.peer);
@@ -420,7 +414,7 @@ mod tests {
     }
 
     fn make_default_file_priorities(file_infos: &FileInfos) -> FilePriorities {
-        (0..file_infos.len()).collect()
+        (0..file_infos.len()).map(|id| (id, 0)).collect()
     }
 
     #[test]
@@ -573,6 +567,114 @@ mod tests {
             1,
         );
         assert_eq!(got, [3]);
+    }
+
+    /// Three files of two pieces each, "a" (pieces 0-1), "b" (2-3), "c" (4-5), all needed.
+    fn three_files() -> (ChunkTracker, FileInfos) {
+        let piece_length = 16384u32;
+        let lengths = Lengths::new(piece_length as u64 * 6, piece_length).unwrap();
+        let bf_len = lengths.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bf_len].into_boxed_slice());
+        for i in 0..6 {
+            selected.set(i, true);
+        }
+        let file_infos: FileInfos = ["a", "b", "c"]
+            .into_iter()
+            .enumerate()
+            .map(|(k, name)| crate::file_info::FileInfo {
+                relative_filename: name.into(),
+                offset_in_torrent: k as u64 * 2 * piece_length as u64,
+                len: 2 * piece_length as u64,
+                piece_range: (k as u32 * 2)..(k as u32 * 2 + 2),
+                attrs: Default::default(),
+            })
+            .collect();
+        let chunks = ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+        (chunks, file_infos)
+    }
+
+    /// The pieces taken one after another with each file's priority `levels`.
+    fn taken_with(
+        levels: &[u8],
+        order: crate::PieceOrder,
+        availability: Option<&crate::piece_order::PieceAvailability>,
+        has: impl Fn(ValidPieceIndex) -> bool,
+    ) -> Vec<u32> {
+        let (chunks, file_infos) = three_files();
+        let mut tracker = PieceTracker::new(chunks);
+        let file_priorities =
+            crate::torrent_state::FileLevels::new(levels.to_vec()).order(&file_infos);
+        (0..6)
+            .map_while(|_| {
+                match tracker.acquire_piece(AcquireRequest {
+                    peer: peer(1),
+                    peer_avg_time: None,
+                    priority_pieces: std::iter::empty(),
+                    file_priorities: &file_priorities,
+                    file_infos: &file_infos,
+                    peer_has_piece: &has,
+                    can_steal: |_| true,
+                    order,
+                    availability,
+                    seed: 7,
+                    skip: 0,
+                }) {
+                    AcquireResult::Reserved(p) => Some(p.get()),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_higher_file_priority_comes_first_in_order() {
+        let strict = crate::PieceOrder::InOrder {
+            first_and_last_first: false,
+        };
+        // Equal: by name.
+        assert_eq!(taken_with(&[], strict, None, |_| true), [0, 1, 2, 3, 4, 5]);
+        // "c" highest, then "a", then "b"; a file past the end of the list has 0.
+        assert_eq!(
+            taken_with(&[1, 0, 2], strict, None, |_| true),
+            [4, 5, 0, 1, 2, 3]
+        );
+        assert_eq!(
+            taken_with(&[0, 1], strict, None, |_| true),
+            [2, 3, 0, 1, 4, 5]
+        );
+        // A peer without the highest file's pieces gives the next one it has.
+        let no_c = |p: ValidPieceIndex| p.get() < 4;
+        assert_eq!(taken_with(&[1, 0, 2], strict, None, no_c), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn rarest_first_keeps_to_the_highest_file_priority() {
+        let availability = crate::piece_order::PieceAvailability::new(6);
+        // "b"'s pieces the rarest, "c"'s the most common.
+        for (piece, n) in [2, 2, 1, 1, 3, 3].into_iter().enumerate() {
+            for _ in 0..n {
+                availability.inc(piece);
+            }
+        }
+        let rarest = crate::PieceOrder::RarestFirst;
+        let got = taken_with(&[], rarest, Some(&availability), |_| true);
+        assert_eq!(&got[..2], [2, 3]);
+        // "c" first however common, then "b" (rarer than "a"), then "a".
+        let mut got = taken_with(&[1, 1, 2], rarest, Some(&availability), |_| true);
+        got[..2].sort_unstable();
+        got[2..4].sort_unstable();
+        got[4..].sort_unstable();
+        assert_eq!(got, [4, 5, 2, 3, 0, 1]);
+    }
+
+    #[test]
+    fn file_levels_sort_by_priority_then_name() {
+        let (_, file_infos) = three_files();
+        let order = crate::torrent_state::FileLevels::new(vec![0, 3, 3]).order(&file_infos);
+        assert_eq!(order, [(1, 3), (2, 3), (0, 0)]);
+        let order = crate::torrent_state::FileLevels::default().order(&file_infos);
+        assert_eq!(order, [(0, 0), (1, 0), (2, 0)]);
     }
 
     #[test]

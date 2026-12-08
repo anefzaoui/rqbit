@@ -135,8 +135,10 @@ pub(crate) struct TorrentStateLocked {
     // If this is None, the torrent was paused, and this live state is useless, and needs to be dropped.
     pub(crate) pieces: Option<PieceTracker>,
 
-    // The sorted file list in which order to download them.
+    // The sorted file list in which order to download them, with their priorities.
     file_priorities: FilePriorities,
+    // The priorities' count of changes it was sorted for (`ManagedTorrentShared::file_priorities`).
+    file_priority_changes: u64,
 
     // If this is None, then it was already used
     fatal_errors_tx: Option<tokio::sync::oneshot::Sender<anyhow::Error>>,
@@ -264,18 +266,10 @@ impl TorrentStateLive {
             .map(|(file_id, _)| file_id)
             .collect();
 
-        // TODO: make it configurable
-        let file_priorities = {
-            let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
-            // sort by filename, cause many torrents have random sort order.
-            pri.sort_unstable_by_key(|id| {
-                paused
-                    .metadata
-                    .file_infos
-                    .get(*id)
-                    .map(|fi| fi.relative_filename.as_path())
-            });
-            pri
+        // By priority, then by filename, cause many torrents have random sort order.
+        let (file_priorities, file_priority_changes) = {
+            let levels = paused.shared.file_priorities.read();
+            (levels.order(&paused.metadata.file_infos), levels.changes)
         };
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
@@ -302,6 +296,7 @@ impl TorrentStateLive {
             _locked: RwLock::new(TorrentStateLocked {
                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
                 file_priorities,
+                file_priority_changes,
                 fatal_errors_tx: Some(fatal_errors_tx),
                 unflushed_bitv_bytes: 0,
             }),
@@ -1584,8 +1579,17 @@ impl PeerHandler {
                 let TorrentStateLocked {
                     pieces,
                     file_priorities,
+                    file_priority_changes,
                     ..
                 } = &mut **g;
+                // Priorities set since: the files sorted again.
+                {
+                    let levels = self.state.shared.file_priorities.read();
+                    if levels.changes != *file_priority_changes {
+                        *file_priorities = levels.order(&self.state.metadata.file_infos);
+                        *file_priority_changes = levels.changes;
+                    }
+                }
                 let pieces = pieces.as_mut().ok_or(Error::ChunkTrackerEmpty)?;
                 let result = pieces.acquire_piece(AcquireRequest {
                     peer: self.addr,

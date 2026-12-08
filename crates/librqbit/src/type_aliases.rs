@@ -14,7 +14,9 @@ pub type PeerHandle = SocketAddr;
 pub type PeerStream = BoxStream<'static, SocketAddr>;
 pub type FileInfos = Vec<FileInfo>;
 pub(crate) type FileStorage = Box<dyn TorrentStorage>;
-pub(crate) type FilePriorities = Vec<usize>;
+/// Each file (its id) with its priority (a larger one first), in the order files are downloaded:
+/// by priority, then by name.
+pub(crate) type FilePriorities = Vec<(usize, u8)>;
 
 pub(crate) type BoxAsyncReadVectored = Box<dyn AsyncReadVectored + Unpin + Send + 'static>;
 pub(crate) type BoxAsyncWrite = Box<dyn AsyncWrite + Unpin + Send + 'static>;

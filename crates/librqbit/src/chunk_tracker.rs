@@ -212,20 +212,21 @@ impl ChunkTracker {
         hns
     }
 
-    /// The queued pieces of the files still needed, file by file in `file_priorities`' order;
-    /// in each file its first and last pieces first when `first_and_last_first`, else from its
-    /// start to its end.
+    /// The queued pieces of the files still needed, each with its file's priority, file by file
+    /// in `file_priorities`' order (a higher priority first); in each file its first and last
+    /// pieces first when `first_and_last_first`, else from its start to its end. A piece two
+    /// files share comes with each of them.
     pub(crate) fn iter_queued_pieces<'a>(
         &'a self,
         file_priorities: &'a FilePriorities,
         file_infos: &'a FileInfos,
         first_and_last_first: bool,
-    ) -> impl Iterator<Item = ValidPieceIndex> + 'a {
+    ) -> impl Iterator<Item = (u8, ValidPieceIndex)> + 'a {
         file_priorities
             .iter()
-            .filter_map(|p| Some((*p, file_infos.get(*p)?)))
-            .filter(|(id, f)| self.per_file_bytes[*id] != f.len)
-            .flat_map(move |(_id, f)| {
+            .filter_map(|(p, level)| Some((*p, *level, file_infos.get(*p)?)))
+            .filter(|(id, _, f)| self.per_file_bytes[*id] != f.len)
+            .flat_map(move |(_id, level, f)| {
                 let (ends_first, in_order) = if first_and_last_first {
                     (Some(f.iter_piece_priorities()), None)
                 } else {
@@ -235,10 +236,11 @@ impl ChunkTracker {
                     .into_iter()
                     .flatten()
                     .chain(in_order.into_iter().flatten())
+                    .map(move |id| (level, id))
             })
-            .filter(|id| self.queue_pieces[*id])
-            .filter_map(|id| id.try_into().ok())
-            .filter_map(|id| self.lengths.validate_piece_index(id))
+            .filter(|(_, id)| self.queue_pieces[*id])
+            .filter_map(|(level, id)| Some((level, id.try_into().ok()?)))
+            .filter_map(|(level, id)| Some((level, self.lengths.validate_piece_index(id)?)))
     }
 
     pub(crate) fn is_piece_have(&self, id: ValidPieceIndex) -> bool {

@@ -302,6 +302,11 @@ pub struct AddTorrentOptions {
     #[serde(default)]
     pub piece_order: Option<crate::PieceOrder>,
 
+    /// Each file's priority by its id, a larger one downloaded first (None, or a file past
+    /// its end: 0). Changeable later with `ManagedTorrent::set_file_priorities`.
+    #[serde(default)]
+    pub file_priorities: Option<Vec<u8>>,
+
     /// Initial peers to start of with.
     pub initial_peers: Option<Vec<SocketAddr>>,
 
@@ -1624,6 +1629,9 @@ impl Session {
                 ratelimits: Arc::new(crate::limits::Limits::new(opts.ratelimits)),
                 piece_order: parking_lot::RwLock::new(opts.piece_order.unwrap_or_default()),
                 piece_order_seed: rand::random(),
+                file_priorities: parking_lot::RwLock::new(crate::torrent_state::FileLevels::new(
+                    opts.file_priorities.unwrap_or_default(),
+                )),
                 id,
                 span,
                 info_hash,

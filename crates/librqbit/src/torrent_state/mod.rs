@@ -205,6 +205,43 @@ pub struct ManagedTorrentShared {
     /// (`ManagedTorrent::set_piece_order`), and a seed of its own for rarest-first's ties.
     pub(crate) piece_order: parking_lot::RwLock<crate::PieceOrder>,
     pub(crate) piece_order_seed: u64,
+
+    /// Each file's priority, changeable while it runs (`ManagedTorrent::set_file_priorities`).
+    pub(crate) file_priorities: parking_lot::RwLock<FileLevels>,
+}
+
+/// Each file's priority by its id (a larger one is downloaded first; a file without one has 0),
+/// and how many times they were set, for a running torrent to see a change.
+#[derive(Default)]
+pub(crate) struct FileLevels {
+    pub(crate) changes: u64,
+    pub(crate) levels: Vec<u8>,
+}
+
+impl FileLevels {
+    pub(crate) fn new(levels: Vec<u8>) -> Self {
+        Self { changes: 0, levels }
+    }
+
+    /// The files' ids, each with its priority, in the order they are downloaded: a higher
+    /// priority first, then by name (many torrents list their files in no order).
+    pub(crate) fn order(
+        &self,
+        file_infos: &crate::type_aliases::FileInfos,
+    ) -> crate::type_aliases::FilePriorities {
+        let mut order: crate::type_aliases::FilePriorities = (0..file_infos.len())
+            .map(|id| (id, self.levels.get(id).copied().unwrap_or(0)))
+            .collect();
+        order.sort_by(|(a, la), (b, lb)| {
+            lb.cmp(la).then_with(|| {
+                file_infos[*a]
+                    .relative_filename
+                    .as_path()
+                    .cmp(file_infos[*b].relative_filename.as_path())
+            })
+        });
+        order
+    }
 }
 
 impl ManagedTorrentShared {
@@ -280,6 +317,21 @@ impl ManagedTorrent {
     /// each peer is asked for follows it.
     pub fn set_piece_order(&self, order: crate::PieceOrder) {
         *self.shared.piece_order.write() = order;
+    }
+
+    /// Each file's priority, by its id (a file past its end has 0).
+    pub fn file_priorities(&self) -> Vec<u8> {
+        self.shared.file_priorities.read().levels.clone()
+    }
+
+    /// Set each file's priority, by its id, while it runs or not: a file's pieces are asked
+    /// for before those of any file with a lower one (each peer is asked for the highest it
+    /// has), files of the same priority in the torrent's piece order. A file past the end of
+    /// `levels` has 0. Which files are downloaded at all is `only_files`'.
+    pub fn set_file_priorities(&self, levels: Vec<u8>) {
+        let mut g = self.shared.file_priorities.write();
+        g.levels = levels;
+        g.changes += 1;
     }
 
     pub fn only_files(&self) -> Option<Vec<usize>> {
