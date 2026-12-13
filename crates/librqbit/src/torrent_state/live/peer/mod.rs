@@ -297,6 +297,9 @@ pub(crate) struct LivePeerState {
     pub tx: PeerTx,
 
     pub connection_kind: ConnectionKind,
+
+    /// The connection is RC4-encrypted (MSE/PE).
+    pub encrypted: bool,
 }
 
 impl LivePeerState {
@@ -318,6 +321,7 @@ impl LivePeerState {
             request_slots_changed: Default::default(),
             tx,
             connection_kind,
+            encrypted: false,
         }
     }
 

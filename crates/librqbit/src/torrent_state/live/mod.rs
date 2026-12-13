@@ -1254,6 +1254,17 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         Ok(())
     }
 
+    fn on_encrypted(&self) {
+        self.counters
+            .encrypted_connections
+            .fetch_add(1, Ordering::Relaxed);
+        self.state
+            .peers
+            .with_live_mut(self.addr, "on_encrypted", |live| {
+                live.encrypted = true;
+            });
+    }
+
     fn on_uploaded_bytes(&self, bytes: u32) {
         self.counters
             .uploaded_bytes

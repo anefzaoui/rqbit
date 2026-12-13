@@ -119,6 +119,7 @@ metrics-exporter-prometheus = { version = "0.18", default-features = false }
 mime_guess = { version = "2", default-features = false }
 network-interface = "2"
 nix = "0.30"
+num-bigint = "0.4"
 notify = "8"
 openssl = "0.10"
 parking_lot = "0.12"

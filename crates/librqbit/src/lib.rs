@@ -61,6 +61,7 @@ mod ip_ranges;
 pub mod limits;
 mod listen;
 mod merge_streams;
+mod mse;
 mod net_watch;
 mod peer_connection;
 mod peer_info_reader;
@@ -93,6 +94,7 @@ pub use dht;
 pub use dht_utils::MetadataProgress;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 pub use listen::{ListenerMode, ListenerOptions};
+pub use mse::EncryptionPolicy;
 pub use peer_connection::PeerConnectionOptions;
 pub use piece_order::PieceOrder;
 pub use session::{

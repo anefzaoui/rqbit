@@ -202,6 +202,8 @@ pub(crate) struct StreamConnector {
     utp_socket: Option<Arc<librqbit_utp::UtpSocketUdp>>,
     stats: ConnectStatsAtomic,
     ipv4_only: bool,
+    /// [`crate::EncryptionPolicy`] of the peer connections made and accepted from now on.
+    encryption: std::sync::atomic::AtomicU8,
 }
 
 impl StreamConnector {
@@ -228,7 +230,17 @@ impl StreamConnector {
             bind_ip: config.bind_ip,
             stats: Default::default(),
             ipv4_only: config.ipv4_only,
+            encryption: Default::default(),
         })
+    }
+
+    pub fn encryption(&self) -> crate::EncryptionPolicy {
+        crate::EncryptionPolicy::from_u8(self.encryption.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn set_encryption(&self, policy: crate::EncryptionPolicy) {
+        self.encryption
+            .store(policy.to_u8(), std::sync::atomic::Ordering::Relaxed);
     }
 
     fn get_stat(&self, kind: ConnectionKind, is_v6: bool) -> &SingleStatAtomic {

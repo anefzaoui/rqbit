@@ -533,6 +533,11 @@ pub struct SessionOptions {
     /// Force IPv4 only.
     pub ipv4_only: bool,
 
+    /// Protocol encryption (MSE/PE) for peer connections over TCP and uTP, both ways; see
+    /// [`crate::EncryptionPolicy`]. Changed while the session runs with
+    /// [`Session::set_encryption`]. Default: plain connections only.
+    pub encryption: crate::EncryptionPolicy,
+
     /// Override the client name and version used in User-Agent headers and
     /// peer extended handshakes. Defaults to "rqbit X.Y.Z".
     pub client_name_and_version: Option<String>,
@@ -605,6 +610,7 @@ impl Default for SessionOptions {
             disable_upload: false,
             disable_local_service_discovery: false,
             ipv4_only: false,
+            encryption: Default::default(),
             client_name_and_version: None,
             configure_http_client: None,
             peer_filter: None,
@@ -641,6 +647,8 @@ pub(crate) struct CheckedIncomingConnection {
     pub writer: BoxAsyncWrite,
     pub read_buf: ReadBuf,
     pub handshake: Handshake,
+    /// RC4-encrypted (MSE/PE).
+    pub encrypted: bool,
 }
 
 struct InternalAddResult {
@@ -895,6 +903,7 @@ impl Session {
                 .await
                 .context("error creating stream connector")?,
             );
+            stream_connector.set_encryption(opts.encryption);
 
             let blocklist = if let Some(blocklist_url) = opts.blocklist_url {
                 info!(url = blocklist_url, "loading p2p blocklist");
@@ -1093,7 +1102,8 @@ impl Session {
         mut reader: BoxAsyncReadVectored,
         writer: BoxAsyncWrite,
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
-        let (rwtimeout, our_peer_id) = {
+        use tokio::io::AsyncReadExt;
+        let (rwtimeout, our_peer_id, policy) = {
             let session = session.upgrade().context("session is dead")?;
             let rwtimeout = session
                 .peer_opts
@@ -1121,7 +1131,45 @@ impl Session {
                     .fetch_add(1, Ordering::Relaxed);
                 bail!("Incoming ip {incoming_ip} is not in allowlist");
             }
-            (rwtimeout, session.peer_id)
+            (rwtimeout, session.peer_id, session.connector.encryption())
+        };
+
+        // A plain handshake, or protocol encryption (MSE/PE), told apart by the first bytes.
+        let mut first = [0u8; 20];
+        tokio::time::timeout(rwtimeout, reader.read_exact(&mut first))
+            .await
+            .context("timeout reading handshake")?
+            .context("error reading handshake")?;
+        let (mut reader, writer, encrypted_for) = if &first == crate::mse::PLAIN_HANDSHAKE_START {
+            if policy == crate::EncryptionPolicy::Require {
+                bail!("a plain connection, refused: encryption is required");
+            }
+            let reader: BoxAsyncReadVectored =
+                Box::new(crate::mse::PrefixedReader::new(first.to_vec(), reader));
+            (reader, writer, None)
+        } else {
+            if policy == crate::EncryptionPolicy::Disabled {
+                bail!("not a BitTorrent handshake (encrypted connections are off)");
+            }
+            let known: Vec<([u8; 20], Id20)> = session
+                .upgrade()
+                .context("session is dead")?
+                .db
+                .read()
+                .torrents
+                .values()
+                .map(|t| (crate::mse::req2_of(&t.info_hash()), t.info_hash()))
+                .collect();
+            let (n, info_hash) = crate::mse::respond(
+                first,
+                reader,
+                writer,
+                |r| known.iter().find(|(h, _)| h == r).map(|(_, ih)| *ih),
+                policy == crate::EncryptionPolicy::Require,
+                rwtimeout,
+            )
+            .await?;
+            (n.reader, n.writer, Some((info_hash, n.encrypted)))
         };
 
         let mut read_buf = ReadBuf::new();
@@ -1133,6 +1181,11 @@ impl Session {
 
         if h.peer_id == our_peer_id {
             bail!("seems like we are connecting to ourselves, ignoring");
+        }
+        if let Some((info_hash, _)) = encrypted_for
+            && info_hash != h.info_hash
+        {
+            bail!("the handshake names another torrent than the encrypted one");
         }
 
         let (id, torrent) = session
@@ -1160,6 +1213,7 @@ impl Session {
                 kind,
                 handshake: h,
                 read_buf,
+                encrypted: encrypted_for.is_some_and(|(_, encrypted)| encrypted),
             },
         ))
     }
@@ -1235,6 +1289,15 @@ impl Session {
         };
         let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], Some(opts), bind_device)?;
         pf.run_forever().await
+    }
+
+    /// Protocol encryption (MSE/PE) for the peer connections made and accepted from now on.
+    pub fn set_encryption(&self, policy: crate::EncryptionPolicy) {
+        self.connector.set_encryption(policy);
+    }
+
+    pub fn encryption(&self) -> crate::EncryptionPolicy {
+        self.connector.encryption()
     }
 
     pub fn get_dht(&self) -> Option<&Dht> {
