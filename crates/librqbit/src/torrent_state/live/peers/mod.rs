@@ -27,6 +27,9 @@ pub(crate) struct PeerStates {
     // bitfields: update_bitfield, count_have, and a live peer leaving (Peer::set_state,
     // drop_peer).
     pub availability: crate::piece_order::PieceAvailability,
+    // The peers (by peer id) seen with the whole torrent in this run (`seeders_seen`): a
+    // finished torrent lets seeders go, and this still counts them.
+    pub known_seeders: parking_lot::Mutex<HashSet<librqbit_core::hash_id::Id20>>,
 }
 
 impl Drop for PeerStates {
@@ -156,6 +159,9 @@ impl PeerStates {
         live.seeder = seeder;
         self.stats.seeder_flag_changed(seeder);
         self.session_stats.seeder_flag_changed(seeder);
+        if seeder && self.known_seeders.lock().insert(live.peer_id) {
+            crate::torrent_state::utils::atomic_inc(&self.stats.seeders_seen);
+        }
     }
 
     pub fn mark_peer_connecting(&self, h: PeerHandle) -> crate::Result<(PeerRx, PeerTx)> {
@@ -226,6 +232,7 @@ mod tests {
             stats: Default::default(),
             states: Default::default(),
             availability: crate::piece_order::PieceAvailability::new(TOTAL_PIECES),
+            known_seeders: Default::default(),
         }
     }
 
@@ -236,7 +243,9 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         peers
             .with_peer_mut(addr, "test", |peer| {
-                peer.incoming_connection(Id20::default(), tx, peers, ConnectionKind::Tcp)
+                let mut id = [0u8; 20];
+                id[..2].copy_from_slice(&addr.port().to_be_bytes());
+                peer.incoming_connection(Id20::new(id), tx, peers, ConnectionKind::Tcp)
             })
             .unwrap()
             .unwrap();
@@ -330,5 +339,28 @@ mod tests {
 
         peers.drop_peer(a).unwrap();
         assert_eq!(live_seeders(&peers), (1, 1));
+    }
+
+    #[test]
+    fn seeders_seen_counts_each_peer_once_and_keeps_those_gone() {
+        let peers = make_peer_states();
+        let (a, _rx_a) = add_live_peer(&peers, "127.0.0.1:1234");
+        let (b, _rx_b) = add_live_peer(&peers, "127.0.0.1:1235");
+        peers
+            .update_bitfield(a, full_bitfield(), TOTAL_PIECES)
+            .unwrap();
+        peers
+            .update_bitfield(a, empty_bitfield(), TOTAL_PIECES)
+            .unwrap();
+        peers
+            .update_bitfield(a, full_bitfield(), TOTAL_PIECES)
+            .unwrap();
+        assert_eq!(peers.stats().seeders_seen, 1);
+        peers.mark_peer_not_needed(a).unwrap();
+        assert_eq!(peers.stats().seeders_seen, 1);
+        peers
+            .update_bitfield(b, full_bitfield(), TOTAL_PIECES)
+            .unwrap();
+        assert_eq!(peers.stats().seeders_seen, 2);
     }
 }

@@ -17,6 +17,8 @@ gen_stats!(AggregatePeerStatsAtomic AggregatePeerStats, [
     live_utp u32,
     live_socks u32,
     live_seeders u32,
+    // Peers (by peer id) seen with the whole torrent in this run, connected now or not.
+    seeders_seen u32,
     seen u32,
     dead u32,
     not_needed u32,

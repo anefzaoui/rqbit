@@ -105,7 +105,7 @@ pub use session::{
 pub use stream_connect::ConnectionOptions;
 pub use torrent_state::{
     ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata, TorrentStats,
-    TorrentStatsState, web_seed::WebSeedStats,
+    TorrentStatsState, TrackerSwarm, web_seed::WebSeedStats,
 };
 pub use tracker_comms::UdpTrackerAddrFilter;
 pub use type_aliases::FileInfos;

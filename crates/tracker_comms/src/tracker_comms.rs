@@ -126,6 +126,11 @@ impl TrackerCommsStats {
 
 pub trait TorrentStatsProvider: Send + Sync {
     fn get(&self) -> TrackerCommsStats;
+
+    /// What a tracker said of the swarm in its last answer: how many peers have the whole
+    /// torrent (seeders) and how many don't yet (leechers). An HTTP tracker that leaves a
+    /// count out gives None for it.
+    fn on_swarm_counts(&self, _tracker: &Url, _seeders: Option<u32>, _leechers: Option<u32>) {}
 }
 
 impl TorrentStatsProvider for () {
@@ -442,6 +447,11 @@ impl TrackerComms {
             })?
             .0;
 
+        self.stats.on_swarm_counts(
+            tracker_url,
+            response.complete.map(|c| c.min(u32::MAX as u64) as u32),
+            response.incomplete.map(|c| c.min(u32::MAX as u64) as u32),
+        );
         for peer in response.iter_peers() {
             self.tx.send(peer).await?;
         }
@@ -499,7 +509,7 @@ impl TrackerComms {
             match addrs {
                 UdpTrackerResolveResult::One(addr) => {
                     match self
-                        .tracker_one_request_udp(addr, &client)
+                        .tracker_one_request_udp(&url, addr, &client)
                         .instrument(trace_span!("udp request", ?addr))
                         .await
                     {
@@ -515,9 +525,9 @@ impl TrackerComms {
                 }
                 UdpTrackerResolveResult::Two(v4, v6) => {
                     let (r4, r6) = tokio::join!(
-                        self.tracker_one_request_udp(v4.into(), &client)
+                        self.tracker_one_request_udp(&url, v4.into(), &client)
                             .instrument(trace_span!("udp request", addr=?v4)),
-                        self.tracker_one_request_udp(v6.into(), &client)
+                        self.tracker_one_request_udp(&url, v6.into(), &client)
                             .instrument(trace_span!("udp request", addr=?v6))
                     );
                     let r = r4.or(r6).ok();
@@ -530,6 +540,7 @@ impl TrackerComms {
 
     async fn tracker_one_request_udp(
         &self,
+        url: &Url,
         addr: SocketAddr,
         client: &UdpTrackerClient,
     ) -> anyhow::Result<Duration> {
@@ -561,6 +572,8 @@ impl TrackerComms {
         match client.announce(addr, request).await {
             Ok(response) => {
                 trace!(len = response.addrs.len(), "received announce response");
+                self.stats
+                    .on_swarm_counts(url, Some(response.seeders), Some(response.leechers));
                 for addr in response.addrs {
                     self.tx.send(addr).await.context("rx closed")?;
                 }
@@ -626,6 +639,55 @@ mod tests {
             let err = read_body_capped(r, 1000).await.unwrap_err();
             assert!(format!("{err:#}").contains("larger than"), "{err:#}");
         }
+    }
+
+    /// Records what trackers said of the swarm.
+    #[derive(Default)]
+    struct SwarmRecorder(std::sync::Mutex<Vec<(Option<u32>, Option<u32>)>>);
+
+    impl super::TorrentStatsProvider for Arc<SwarmRecorder> {
+        fn get(&self) -> super::TrackerCommsStats {
+            Default::default()
+        }
+        fn on_swarm_counts(&self, _: &Url, seeders: Option<u32>, leechers: Option<u32>) {
+            self.0.lock().unwrap().push((seeders, leechers));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http_trackers_seeder_and_leecher_counts_are_passed_on() {
+        let (tx, mut peers) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move { while peers.recv().await.is_some() {} });
+        let recorder = Arc::new(SwarmRecorder::default());
+        let comms = super::TrackerComms {
+            info_hash: Default::default(),
+            peer_id: Default::default(),
+            stats: Box::new(recorder.clone()),
+            force_tracker_interval: None,
+            tx,
+            announce_port: 6881,
+            reqwest_client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            key: 1,
+            network: None,
+        };
+        let with = answer_once(
+            b"d8:completei3e10:incompletei5e8:intervali60e5:peers0:e".to_vec(),
+            true,
+        )
+        .await;
+        comms
+            .tracker_one_request_http(&Url::parse(&with).unwrap(), None)
+            .await
+            .unwrap();
+        let without = answer_once(b"d8:intervali60e5:peers0:e".to_vec(), true).await;
+        comms
+            .tracker_one_request_http(&Url::parse(&without).unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            *recorder.0.lock().unwrap(),
+            vec![(Some(3), Some(5)), (None, None)]
+        );
     }
 
     #[tokio::test]

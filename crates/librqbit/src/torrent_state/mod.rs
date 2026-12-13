@@ -5,7 +5,7 @@ pub mod stats;
 mod streaming;
 pub mod utils;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -210,6 +210,17 @@ pub struct ManagedTorrentShared {
 
     /// Each file's priority, changeable while it runs (`ManagedTorrent::set_file_priorities`).
     pub(crate) file_priorities: parking_lot::RwLock<FileLevels>,
+
+    /// Each tracker's last word on the swarm (`ManagedTorrent::tracker_swarm`).
+    pub(crate) swarm_counts: parking_lot::Mutex<HashMap<url::Url, TrackerSwarm>>,
+}
+
+/// What trackers said of a torrent's swarm: peers with the whole torrent (seeders) and
+/// without it yet (leechers), None where no tracker gave the count.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct TrackerSwarm {
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
 }
 
 /// Each file's priority by its id (a larger one is downloaded first; a file without one has 0),
@@ -279,6 +290,21 @@ impl ManagedTorrent {
 
     pub fn shared(&self) -> &ManagedTorrentShared {
         &self.shared
+    }
+
+    /// The swarm as its trackers last described it: the largest count any tracker gave (the
+    /// counts include this client once a tracker has heard from it). None: no tracker
+    /// answered yet.
+    pub fn tracker_swarm(&self) -> Option<TrackerSwarm> {
+        let counts = self.shared.swarm_counts.lock();
+        if counts.is_empty() {
+            return None;
+        }
+        let most = |f: fn(&TrackerSwarm) -> Option<u32>| counts.values().filter_map(f).max();
+        Some(TrackerSwarm {
+            seeders: most(|c| c.seeders),
+            leechers: most(|c| c.leechers),
+        })
     }
 
     /// The resolved on-disk folder this torrent's files are written under.

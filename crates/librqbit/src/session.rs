@@ -1742,6 +1742,7 @@ impl Session {
                 span,
                 info_hash,
                 trackers: trackers.into_iter().collect(),
+                swarm_counts: Default::default(),
                 web_seeds: web_seeds
                     .into_iter()
                     .filter(|u| self.web_seed_allowed(u))
@@ -2257,6 +2258,23 @@ impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
                 TS::Paused => S::Paused,
                 TS::Error => S::None,
             },
+        }
+    }
+
+    fn on_swarm_counts(&self, tracker: &url::Url, seeders: Option<u32>, leechers: Option<u32>) {
+        let mt = self.session.with_torrents(|torrents| {
+            for (_, mt) in torrents {
+                if mt.info_hash() == self.info_hash {
+                    return Some(mt.clone());
+                }
+            }
+            None
+        });
+        if let Some(mt) = mt {
+            mt.shared.swarm_counts.lock().insert(
+                tracker.clone(),
+                crate::torrent_state::TrackerSwarm { seeders, leechers },
+            );
         }
     }
 }

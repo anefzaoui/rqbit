@@ -296,6 +296,7 @@ impl TorrentStateLive {
                 availability: crate::piece_order::PieceAvailability::new(
                     paused.metadata.lengths().total_pieces() as usize,
                 ),
+                known_seeders: Default::default(),
             },
             _locked: RwLock::new(TorrentStateLocked {
                 pieces: Some(PieceTracker::new(paused.chunk_tracker)),
