@@ -14,6 +14,9 @@ use self::stats::{AggregatePeerStats, AggregatePeerStatsAtomic};
 
 use super::peer::{LivePeerState, Peer, PeerRx, PeerState, PeerTx};
 
+/// The most addresses `seeders_seen` counts.
+pub(crate) const MAX_SEEDERS_SEEN: usize = 1024;
+
 pub mod stats;
 
 pub(crate) struct PeerStates {
@@ -27,9 +30,10 @@ pub(crate) struct PeerStates {
     // bitfields: update_bitfield, count_have, and a live peer leaving (Peer::set_state,
     // drop_peer).
     pub availability: crate::piece_order::PieceAvailability,
-    // The peers (by peer id) seen with the whole torrent in this run (`seeders_seen`): a
-    // finished torrent lets seeders go, and this still counts them.
-    pub known_seeders: parking_lot::Mutex<HashSet<librqbit_core::hash_id::Id20>>,
+    // The addresses seen with the whole torrent in this run (`seeders_seen`), at most
+    // `MAX_SEEDERS_SEEN`: a finished torrent lets seeders go, and this still counts them. By
+    // address, not peer id: a peer reconnecting under new ids counts once.
+    pub known_seeders: parking_lot::Mutex<HashSet<std::net::IpAddr>>,
 }
 
 impl Drop for PeerStates {
@@ -144,14 +148,19 @@ impl PeerStates {
             self.availability.sub(&live.bitfield);
             self.availability.add(&bitfield);
             live.bitfield = bitfield;
-            self.update_seeder_flag(live, total_pieces);
+            self.update_seeder_flag(handle, live, total_pieces);
         })
     }
 
     // Recompute the cached "this peer has the full torrent" flag after its bitfield
     // changed, keeping the aggregate seeder counters in sync. Must be called on every
     // bitfield change of a live peer.
-    pub fn update_seeder_flag(&self, live: &mut LivePeerState, total_pieces: usize) {
+    pub fn update_seeder_flag(
+        &self,
+        handle: PeerHandle,
+        live: &mut LivePeerState,
+        total_pieces: usize,
+    ) {
         let seeder = live.has_full_torrent(total_pieces);
         if seeder == live.seeder {
             return;
@@ -159,8 +168,11 @@ impl PeerStates {
         live.seeder = seeder;
         self.stats.seeder_flag_changed(seeder);
         self.session_stats.seeder_flag_changed(seeder);
-        if seeder && self.known_seeders.lock().insert(live.peer_id) {
-            crate::torrent_state::utils::atomic_inc(&self.stats.seeders_seen);
+        if seeder {
+            let mut known = self.known_seeders.lock();
+            if known.len() < MAX_SEEDERS_SEEN && known.insert(handle.ip().to_canonical()) {
+                crate::torrent_state::utils::atomic_inc(&self.stats.seeders_seen);
+            }
         }
     }
 
@@ -297,7 +309,7 @@ mod tests {
             peers
                 .with_live_mut(addr, "test", |live| {
                     *live.bitfield.get_mut(piece).unwrap() = true;
-                    peers.update_seeder_flag(live, TOTAL_PIECES);
+                    peers.update_seeder_flag(addr, live, TOTAL_PIECES);
                 })
                 .unwrap();
             let expected = u32::from(piece == TOTAL_PIECES - 1);
@@ -342,10 +354,12 @@ mod tests {
     }
 
     #[test]
-    fn seeders_seen_counts_each_peer_once_and_keeps_those_gone() {
+    fn seeders_seen_counts_each_address_once_and_keeps_those_gone() {
         let peers = make_peer_states();
         let (a, _rx_a) = add_live_peer(&peers, "127.0.0.1:1234");
-        let (b, _rx_b) = add_live_peer(&peers, "127.0.0.1:1235");
+        let (b, _rx_b) = add_live_peer(&peers, "127.0.0.2:1235");
+        // Another peer id at a's address (a reconnection, or a second client behind it).
+        let (c, _rx_c) = add_live_peer(&peers, "127.0.0.1:1236");
         peers
             .update_bitfield(a, full_bitfield(), TOTAL_PIECES)
             .unwrap();
@@ -362,5 +376,28 @@ mod tests {
             .update_bitfield(b, full_bitfield(), TOTAL_PIECES)
             .unwrap();
         assert_eq!(peers.stats().seeders_seen, 2);
+        peers
+            .update_bitfield(c, full_bitfield(), TOTAL_PIECES)
+            .unwrap();
+        assert_eq!(peers.stats().seeders_seen, 2);
+    }
+
+    #[test]
+    fn seeders_seen_stops_at_its_bound() {
+        let peers = make_peer_states();
+        peers
+            .known_seeders
+            .lock()
+            .extend((0..MAX_SEEDERS_SEEN).map(|i| {
+                std::net::IpAddr::from(std::net::Ipv4Addr::from(
+                    0x0a00_0000 + u32::try_from(i).unwrap(),
+                ))
+            }));
+        let (a, _rx_a) = add_live_peer(&peers, "127.0.0.1:1234");
+        peers
+            .update_bitfield(a, full_bitfield(), TOTAL_PIECES)
+            .unwrap();
+        assert_eq!(peers.stats().seeders_seen, 0);
+        assert_eq!(peers.known_seeders.lock().len(), MAX_SEEDERS_SEEN);
     }
 }

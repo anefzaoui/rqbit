@@ -1784,9 +1784,11 @@ impl PeerHandler {
                     }
                 };
                 trace!("updated bitfield with have={}", have);
-                self.state
-                    .peers
-                    .update_seeder_flag(live, self.state.lengths.total_pieces() as usize);
+                self.state.peers.update_seeder_flag(
+                    self.addr,
+                    live,
+                    self.state.lengths.total_pieces() as usize,
+                );
                 if live.seeder {
                     debug!("peer has full torrent");
                 }

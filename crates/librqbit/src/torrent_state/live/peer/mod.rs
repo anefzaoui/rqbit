@@ -263,7 +263,8 @@ impl Peer {
 
 #[derive(Debug)]
 pub(crate) struct LivePeerState {
-    pub(crate) peer_id: Id20,
+    #[allow(dead_code)]
+    peer_id: Id20,
 
     pub client_name: Option<String>,
 

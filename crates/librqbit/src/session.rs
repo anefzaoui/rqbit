@@ -2323,7 +2323,10 @@ impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
         if let Some(mt) = mt {
             mt.shared.swarm_counts.lock().insert(
                 tracker.clone(),
-                crate::torrent_state::TrackerSwarm { seeders, leechers },
+                (
+                    crate::torrent_state::TrackerSwarm { seeders, leechers },
+                    std::time::Instant::now(),
+                ),
             );
         }
     }

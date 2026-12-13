@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use anyhow::bail;
@@ -211,8 +211,34 @@ pub struct ManagedTorrentShared {
     /// Each file's priority, changeable while it runs (`ManagedTorrent::set_file_priorities`).
     pub(crate) file_priorities: parking_lot::RwLock<FileLevels>,
 
-    /// Each tracker's last word on the swarm (`ManagedTorrent::tracker_swarm`).
-    pub(crate) swarm_counts: parking_lot::Mutex<HashMap<url::Url, TrackerSwarm>>,
+    /// Each tracker's last word on the swarm and when it came (`ManagedTorrent::tracker_swarm`).
+    pub(crate) swarm_counts: parking_lot::Mutex<HashMap<url::Url, (TrackerSwarm, Instant)>>,
+}
+
+/// How long a tracker's counts are believed: a few of its announce intervals.
+const SWARM_COUNTS_AGE: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// The counts of recent ones (`now` minus [`SWARM_COUNTS_AGE`]), each the middle of what the
+/// trackers said (the lower of the two middles of an even number): one tracker giving wrong
+/// numbers doesn't decide it alone, unless it is the only one.
+fn middle_counts(counts: &[(TrackerSwarm, Instant)], now: Instant) -> Option<TrackerSwarm> {
+    let recent: Vec<&TrackerSwarm> = counts
+        .iter()
+        .filter(|(_, at)| now.saturating_duration_since(*at) < SWARM_COUNTS_AGE)
+        .map(|(c, _)| c)
+        .collect();
+    if recent.is_empty() {
+        return None;
+    }
+    let middle = |f: fn(&TrackerSwarm) -> Option<u32>| {
+        let mut v: Vec<u32> = recent.iter().filter_map(|c| f(c)).collect();
+        v.sort_unstable();
+        v.get(v.len().saturating_sub(1) / 2).copied()
+    };
+    Some(TrackerSwarm {
+        seeders: middle(|c| c.seeders),
+        leechers: middle(|c| c.leechers),
+    })
 }
 
 /// What trackers said of a torrent's swarm: peers with the whole torrent (seeders) and
@@ -292,19 +318,13 @@ impl ManagedTorrent {
         &self.shared
     }
 
-    /// The swarm as its trackers last described it: the largest count any tracker gave (the
-    /// counts include this client once a tracker has heard from it). None: no tracker
-    /// answered yet.
+    /// The swarm as its trackers recently described it: of each count, the middle of what the
+    /// trackers that answered in the last hours gave (the counts include this client once a
+    /// tracker has heard from it). None: no tracker answered lately.
     pub fn tracker_swarm(&self) -> Option<TrackerSwarm> {
-        let counts = self.shared.swarm_counts.lock();
-        if counts.is_empty() {
-            return None;
-        }
-        let most = |f: fn(&TrackerSwarm) -> Option<u32>| counts.values().filter_map(f).max();
-        Some(TrackerSwarm {
-            seeders: most(|c| c.seeders),
-            leechers: most(|c| c.leechers),
-        })
+        let counts: Vec<(TrackerSwarm, Instant)> =
+            self.shared.swarm_counts.lock().values().copied().collect();
+        middle_counts(&counts, Instant::now())
     }
 
     /// The resolved on-disk folder this torrent's files are written under.
@@ -881,4 +901,39 @@ fn spawn_peer_adder(live: &Arc<TorrentStateLive>, mut peer_rx: PeerStream) {
             }
         },
     );
+}
+
+#[cfg(test)]
+mod swarm_count_tests {
+    use super::{Duration, Instant, SWARM_COUNTS_AGE, TrackerSwarm, middle_counts};
+
+    fn said(seeders: u32, at: Instant) -> (TrackerSwarm, Instant) {
+        (
+            TrackerSwarm {
+                seeders: Some(seeders),
+                leechers: None,
+            },
+            at,
+        )
+    }
+
+    #[test]
+    fn one_tracker_with_a_huge_count_does_not_decide() {
+        let now = Instant::now();
+        let counts = [said(3, now), said(u32::MAX, now), said(4, now)];
+        assert_eq!(middle_counts(&counts, now).unwrap().seeders, Some(4));
+        // Two: the lower one.
+        let counts = [said(3, now), said(u32::MAX, now)];
+        assert_eq!(middle_counts(&counts, now).unwrap().seeders, Some(3));
+        assert_eq!(middle_counts(&counts, now).unwrap().leechers, None);
+    }
+
+    #[test]
+    fn old_counts_are_forgotten() {
+        let then = Instant::now();
+        let now = then + SWARM_COUNTS_AGE + Duration::from_secs(1);
+        assert_eq!(middle_counts(&[said(50, then)], now), None);
+        let counts = [said(50, then), said(2, now)];
+        assert_eq!(middle_counts(&counts, now).unwrap().seeders, Some(2));
+    }
 }
