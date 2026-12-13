@@ -17,6 +17,18 @@ use super::peer::{LivePeerState, Peer, PeerRx, PeerState, PeerTx};
 /// The most addresses `seeders_seen` counts.
 pub(crate) const MAX_SEEDERS_SEEN: usize = 1024;
 
+/// What `seeders_seen` counts a seeder by: its IPv4 address (an IPv4-mapped IPv6 one as that),
+/// or its IPv6 /64, the block one host (one home, one server) is usually given, so a host
+/// can't count many times over by using many of its addresses.
+fn seeder_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(a) => std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+            a.to_bits() & !u128::from(u64::MAX),
+        )),
+        v4 => v4,
+    }
+}
+
 pub mod stats;
 
 pub(crate) struct PeerStates {
@@ -32,7 +44,7 @@ pub(crate) struct PeerStates {
     pub availability: crate::piece_order::PieceAvailability,
     // The addresses seen with the whole torrent in this run (`seeders_seen`), at most
     // `MAX_SEEDERS_SEEN`: a finished torrent lets seeders go, and this still counts them. By
-    // address, not peer id: a peer reconnecting under new ids counts once.
+    // address (`seeder_key`), not peer id: a peer reconnecting under new ids counts once.
     pub known_seeders: parking_lot::Mutex<HashSet<std::net::IpAddr>>,
 }
 
@@ -170,7 +182,7 @@ impl PeerStates {
         self.session_stats.seeder_flag_changed(seeder);
         if seeder {
             let mut known = self.known_seeders.lock();
-            if known.len() < MAX_SEEDERS_SEEN && known.insert(handle.ip().to_canonical()) {
+            if known.len() < MAX_SEEDERS_SEEN && known.insert(seeder_key(handle.ip())) {
                 crate::torrent_state::utils::atomic_inc(&self.stats.seeders_seen);
             }
         }
@@ -380,6 +392,32 @@ mod tests {
             .update_bitfield(c, full_bitfield(), TOTAL_PIECES)
             .unwrap();
         assert_eq!(peers.stats().seeders_seen, 2);
+    }
+
+    #[test]
+    fn seeders_seen_counts_an_ipv6_host_by_its_64_and_a_mapped_address_as_ipv4() {
+        let peers = make_peer_states();
+        let full = |addr: &str| {
+            let (h, rx) = add_live_peer(&peers, addr);
+            peers
+                .update_bitfield(h, full_bitfield(), TOTAL_PIECES)
+                .unwrap();
+            rx
+        };
+        let _a = full("[2001:db8:1:2::1]:1000");
+        let _b = full("[2001:db8:1:2:ffff::9]:1001");
+        assert_eq!(peers.stats().seeders_seen, 1, "one /64");
+        let _c = full("[2001:db8:1:3::1]:1002");
+        assert_eq!(peers.stats().seeders_seen, 2, "another /64");
+        let _d = full("192.0.2.7:1003");
+        let _e = full("[::ffff:192.0.2.7]:1004");
+        assert_eq!(
+            peers.stats().seeders_seen,
+            3,
+            "the mapped address is the IPv4 one"
+        );
+        let _f = full("192.0.2.8:1005");
+        assert_eq!(peers.stats().seeders_seen, 4, "IPv4 by address");
     }
 
     #[test]
