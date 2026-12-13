@@ -237,12 +237,15 @@ impl AsyncReadVectored for EncryptedReader {
 
 /// A writer that encrypts what it writes with RC4. The bytes of a write are encrypted once
 /// (the key stream moves on); until they are all sent, a repeated call (as `write_all` makes
-/// after `Pending`) sends the rest of them.
+/// after `Pending`) sends the rest of them. That call must bring the same bytes again: other
+/// ones are refused (they can't be sent in their place, the key stream has moved on).
 struct EncryptedWriter {
     inner: BoxAsyncWrite,
     cipher: Rc4,
     pending: Vec<u8>,
     sent: usize,
+    /// The bytes being sent, as they were given, kept only after a `Pending`.
+    plain: Vec<u8>,
 }
 
 impl EncryptedWriter {
@@ -257,6 +260,7 @@ impl EncryptedWriter {
             self.sent += n;
         }
         self.pending.clear();
+        self.plain.clear();
         self.sent = 0;
         Poll::Ready(Ok(()))
     }
@@ -269,16 +273,29 @@ impl AsyncWrite for EncryptedWriter {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        if this.pending.is_empty() {
+        let fresh = this.pending.is_empty();
+        if fresh {
             if buf.is_empty() {
                 return Poll::Ready(Ok(0));
             }
             this.pending.extend_from_slice(buf);
             this.cipher.apply(&mut this.pending);
+        } else if !buf.starts_with(&this.plain) {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "MSE: a write after Pending brought other bytes",
+            )));
         }
         let accepted = this.pending.len();
-        std::task::ready!(this.poll_drain(cx))?;
-        Poll::Ready(Ok(accepted))
+        match this.poll_drain(cx) {
+            Poll::Ready(r) => Poll::Ready(r.map(|()| accepted)),
+            Poll::Pending => {
+                if fresh {
+                    this.plain.extend_from_slice(buf);
+                }
+                Poll::Pending
+            }
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -471,6 +488,7 @@ fn finish(
                 cipher: enc,
                 pending: Vec::new(),
                 sent: 0,
+                plain: Vec::new(),
             }),
         )
     } else {
@@ -507,9 +525,15 @@ pub(crate) async fn respond(
             .read_exact(&mut ya[20..])
             .await
             .context("MSE: reading")?;
-        let dh = DhKey::new();
-        let secret = dh.secret(&ya)?;
-        let mut out = dh.public.to_vec();
+        // The arithmetic on a blocking thread: the task that runs this also answers every
+        // other connection coming in.
+        let (public, secret) = tokio::task::spawn_blocking(move || {
+            let dh = DhKey::new();
+            dh.secret(&ya).map(|s| (dh.public, s))
+        })
+        .await
+        .context("MSE: computing the keys")??;
+        let mut out = public.to_vec();
         out.extend_from_slice(&random_pad());
         writer.write_all(&out).await.context("MSE: writing")?;
 
@@ -664,6 +688,69 @@ mod tests {
         assert_eq!(n, 100);
         assert_eq!(&a[..], &plain[..30]);
         assert_eq!(&b[..], &plain[30..]);
+    }
+
+    /// A writer that answers its first write with `Pending`, then takes everything.
+    struct StallsOnce {
+        stalled: bool,
+        got: std::sync::Arc<parking_lot::Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncWrite for StallsOnce {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            if !this.stalled {
+                this.stalled = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            this.got.lock().extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn a_write_after_pending_must_bring_the_same_bytes() {
+        let got = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut writer = EncryptedWriter {
+            inner: Box::new(StallsOnce {
+                stalled: false,
+                got: got.clone(),
+            }),
+            cipher: Rc4::new(b"k"),
+            pending: Vec::new(),
+            sent: 0,
+            plain: Vec::new(),
+        };
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut w = Pin::new(&mut writer);
+        assert!(w.as_mut().poll_write(&mut cx, b"first bytes").is_pending());
+        match w.as_mut().poll_write(&mut cx, b"other bytes") {
+            Poll::Ready(Err(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
+            other => panic!("{other:?}"),
+        }
+        match w.as_mut().poll_write(&mut cx, b"first bytes") {
+            Poll::Ready(Ok(n)) => assert_eq!(n, 11),
+            other => panic!("{other:?}"),
+        }
+        let mut sent = got.lock().clone();
+        Rc4::new(b"k").apply(&mut sent);
+        assert_eq!(&sent[..], b"first bytes");
+        // The next write starts afresh.
+        match w.as_mut().poll_write(&mut cx, b"next") {
+            Poll::Ready(Ok(n)) => assert_eq!(n, 4),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -1176,10 +1176,9 @@ impl Session {
         session: Weak<Self>,
         addr: SocketAddr,
         kind: ConnectionKind,
-        mut reader: BoxAsyncReadVectored,
+        reader: BoxAsyncReadVectored,
         writer: BoxAsyncWrite,
     ) -> anyhow::Result<(Arc<TorrentStateLive>, CheckedIncomingConnection)> {
-        use tokio::io::AsyncReadExt;
         let (rwtimeout, our_peer_id, policy) = {
             let session = session.upgrade().context("session is dead")?;
             let rwtimeout = session
@@ -1211,7 +1210,71 @@ impl Session {
             (rwtimeout, session.peer_id, session.connector.encryption())
         };
 
-        // A plain handshake, or protocol encryption (MSE/PE), told apart by the first bytes.
+        // The whole of it (encryption included) within one read/write timeout: a connection
+        // holds one of the listener's few handshake slots meanwhile.
+        let (reader, writer, encrypted_for, h, read_buf) = tokio::time::timeout(
+            rwtimeout,
+            Self::read_incoming_handshake(session.clone(), reader, writer, policy, rwtimeout),
+        )
+        .await
+        .context("timeout reading handshake")??;
+        trace!("received handshake from {addr}: {:?}", h);
+
+        if h.peer_id == our_peer_id {
+            bail!("seems like we are connecting to ourselves, ignoring");
+        }
+        if let Some((info_hash, _)) = encrypted_for
+            && info_hash != h.info_hash
+        {
+            bail!("the handshake names another torrent than the encrypted one");
+        }
+
+        let (id, torrent) = session
+            .upgrade()
+            .context("session is dead")?
+            .db
+            .read()
+            .torrents
+            .iter()
+            .find(|(_, t)| t.info_hash() == h.info_hash)
+            .map(|(id, t)| (*id, t.clone()))
+            .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?;
+
+        let live = torrent
+            .live_wait_initializing(Duration::from_secs(5))
+            .await
+            .with_context(|| format!("torrent {id} is not live, ignoring connection"))?;
+
+        Ok((
+            live,
+            CheckedIncomingConnection {
+                addr,
+                reader,
+                writer,
+                kind,
+                handshake: h,
+                read_buf,
+                encrypted: encrypted_for.is_some_and(|(_, encrypted)| encrypted),
+            },
+        ))
+    }
+
+    /// An incoming connection's handshake: plain, or after protocol encryption (MSE/PE), told
+    /// apart by the first bytes.
+    async fn read_incoming_handshake(
+        session: Weak<Self>,
+        mut reader: BoxAsyncReadVectored,
+        writer: BoxAsyncWrite,
+        policy: crate::EncryptionPolicy,
+        rwtimeout: Duration,
+    ) -> anyhow::Result<(
+        BoxAsyncReadVectored,
+        BoxAsyncWrite,
+        Option<(Id20, bool)>,
+        Handshake,
+        ReadBuf,
+    )> {
+        use tokio::io::AsyncReadExt;
         let mut first = [0u8; 20];
         tokio::time::timeout(rwtimeout, reader.read_exact(&mut first))
             .await
@@ -1254,45 +1317,7 @@ impl Session {
             .read_handshake(&mut reader, rwtimeout)
             .await
             .context("error reading handshake")?;
-        trace!("received handshake from {addr}: {:?}", h);
-
-        if h.peer_id == our_peer_id {
-            bail!("seems like we are connecting to ourselves, ignoring");
-        }
-        if let Some((info_hash, _)) = encrypted_for
-            && info_hash != h.info_hash
-        {
-            bail!("the handshake names another torrent than the encrypted one");
-        }
-
-        let (id, torrent) = session
-            .upgrade()
-            .context("session is dead")?
-            .db
-            .read()
-            .torrents
-            .iter()
-            .find(|(_, t)| t.info_hash() == h.info_hash)
-            .map(|(id, t)| (*id, t.clone()))
-            .with_context(|| format!("didn't find a matching torrent {:?}", h.info_hash))?;
-
-        let live = torrent
-            .live_wait_initializing(Duration::from_secs(5))
-            .await
-            .with_context(|| format!("torrent {id} is not live, ignoring connection"))?;
-
-        Ok((
-            live,
-            CheckedIncomingConnection {
-                addr,
-                reader,
-                writer,
-                kind,
-                handshake: h,
-                read_buf,
-                encrypted: encrypted_for.is_some_and(|(_, encrypted)| encrypted),
-            },
-        ))
+        Ok((reader, writer, encrypted_for, h, read_buf))
     }
 
     async fn task_listener<A: Accept>(
