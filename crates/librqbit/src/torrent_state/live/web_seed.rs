@@ -2,8 +2,8 @@
 //! its `url-list` or a magnet's `ws=`. Each one is fetched from like a peer that has every
 //! piece: it reserves a piece, fetches its bytes with HTTP range requests (one per file the
 //! piece spans), and hands them to the same write and hash check as a peer's chunks. A piece
-//! that fails its check drops the web seed; one that can't be fetched is queued again, and
-//! after a few failures in a row the web seed is dropped too.
+//! that fails its check drops the web seed; one that can't be fetched (an error, no answer,
+//! too slow) is queued again, and after a few failures in a row the web seed is dropped too.
 
 use std::{
     net::{Ipv6Addr, SocketAddr},
@@ -14,6 +14,8 @@ use std::{
     },
     time::Duration,
 };
+
+use tokio::time::Instant;
 
 use anyhow::{Context, bail};
 use librqbit_core::lengths::ValidPieceIndex;
@@ -29,8 +31,29 @@ use crate::{
 
 /// Failures in a row (a piece that couldn't be fetched) after which a web seed is dropped.
 const MAX_FAILURES: u32 = 5;
+/// The longest a web seed may take to answer a request (its status and headers). The tests'
+/// times are short, so that they don't wait for long.
+const ANSWER_TIMEOUT: Duration = secs(30);
 /// The longest a response may go without a byte.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = secs(30);
+/// A range's whole time: this, plus its length at [`SLOWEST`] bytes a second, plus the time
+/// spent waiting for the download limits. A web seed slower than that is given up on (a
+/// failure), so the piece it holds goes back to the others.
+const RANGE_TIME: Duration = secs(60);
+const SLOWEST: u64 = 4 * 1024;
+/// The most bytes asked of a download limit at once: a limit lets through at most a second
+/// of it at a time, and an HTTP chunk can be larger.
+const LIMIT_STEP: u32 = 16 * 1024;
+/// The most a piece's buffer reserves before its bytes come.
+const FIRST_RESERVE: usize = 64 * 1024;
+const fn secs(n: u64) -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(n * 50)
+    } else {
+        Duration::from_secs(n)
+    }
+}
+
 /// How often a web seed with nothing to fetch looks again.
 const IDLE_RECHECK: Duration = Duration::from_secs(5);
 
@@ -186,7 +209,7 @@ impl TorrentStateLive {
                         *status.error.lock() = Some(format!("{e:#}"));
                         return Ok(());
                     }
-                    tokio::time::sleep(Duration::from_secs(1 << failures.min(5))).await;
+                    tokio::time::sleep(secs(1 << failures.min(5))).await;
                     continue;
                 }
             };
@@ -226,7 +249,8 @@ impl TorrentStateLive {
         let piece_len = self.lengths.piece_length(piece);
         let len = u64::from(piece_len);
         let end = start + len;
-        let mut buf = Vec::with_capacity(piece_len as usize);
+        // Grown as bytes come: a web seed that never sends costs no piece-sized buffer.
+        let mut buf = Vec::with_capacity((piece_len as usize).min(FIRST_RESERVE));
         for (fi, url) in self.metadata.file_infos.iter().zip(urls) {
             let (fstart, fend) = (fi.offset_in_torrent, fi.offset_in_torrent + fi.len);
             let (a, b) = (start.max(fstart), end.min(fend));
@@ -260,14 +284,14 @@ impl TorrentStateLive {
         file_len: u64,
         out: &mut Vec<u8>,
     ) -> anyhow::Result<()> {
-        let mut response = client
-            .get(url.clone())
-            .header(
-                reqwest::header::RANGE,
-                format!("bytes={}-{}", from, from + len - 1),
-            )
-            .send()
-            .await?;
+        let request = client.get(url.clone()).header(
+            reqwest::header::RANGE,
+            format!("bytes={}-{}", from, from + len - 1),
+        );
+        let mut deadline = Instant::now() + RANGE_TIME + Duration::from_secs(len / SLOWEST);
+        let mut response = tokio::time::timeout(ANSWER_TIMEOUT, request.send())
+            .await
+            .with_context(|| format!("{url} didn't answer"))??;
         match response.status() {
             reqwest::StatusCode::PARTIAL_CONTENT => {}
             // The whole file, from a server without ranges: only when it is what was asked.
@@ -276,19 +300,20 @@ impl TorrentStateLive {
         }
         let want = out.len() + usize::try_from(len)?;
         loop {
-            let chunk = tokio::time::timeout(READ_TIMEOUT, response.chunk())
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!("{url} is too slow");
+            }
+            let chunk = tokio::time::timeout(READ_TIMEOUT.min(left), response.chunk())
                 .await
-                .context("the web seed stopped sending")??;
+                .with_context(|| format!("{url} stopped sending or is too slow"))??;
             let Some(chunk) = chunk else { break };
             if out.len() + chunk.len() > want {
                 bail!("{url} sent more than asked");
             }
-            if let Some(n) = u32::try_from(chunk.len()).ok().and_then(NonZeroU32::new) {
-                self.ratelimits.prepare_for_download(n).await?;
-                if let Some(session) = self.shared.session.upgrade() {
-                    session.ratelimits.prepare_for_download(n).await?;
-                }
-            }
+            let waiting = Instant::now();
+            self.within_download_limits(chunk.len()).await?;
+            deadline += waiting.elapsed();
             self.stats
                 .fetched_bytes
                 .fetch_add(chunk.len() as u64, Ordering::Relaxed);
@@ -300,6 +325,30 @@ impl TorrentStateLive {
         }
         if out.len() != want {
             bail!("{url} sent less than asked");
+        }
+        Ok(())
+    }
+
+    /// Waits until the torrent's and the session's download limits let `len` more bytes in,
+    /// asking each in steps a limit can grant.
+    async fn within_download_limits(&self, len: usize) -> crate::Result<()> {
+        let session = self.shared.session.upgrade();
+        let mut left = u32::try_from(len).unwrap_or(u32::MAX);
+        while let Some(step) = NonZeroU32::new(left.min(LIMIT_STEP)) {
+            let step = [
+                self.ratelimits.get_download_bps(),
+                session
+                    .as_ref()
+                    .and_then(|s| s.ratelimits.get_download_bps()),
+            ]
+            .into_iter()
+            .flatten()
+            .fold(step, |a, b| a.min(b));
+            self.ratelimits.prepare_for_download(step).await?;
+            if let Some(session) = &session {
+                session.ratelimits.prepare_for_download(step).await?;
+            }
+            left -= step.get();
         }
         Ok(())
     }

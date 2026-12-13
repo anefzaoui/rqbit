@@ -392,7 +392,7 @@ impl TorrentStateLive {
                 format!("[{}]web_seed", state.shared.id),
                 state
                     .clone()
-                    .task_web_seed(index, session.reqwest_client.clone()),
+                    .task_web_seed(index, session.web_seed_client.clone()),
             );
         }
         Ok(state)

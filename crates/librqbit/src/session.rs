@@ -118,6 +118,8 @@ pub struct Session {
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     pub(crate) reqwest_client: reqwest::Client,
+    /// The web seeds' client: as `reqwest_client`, with redirects judged by `web_seed_filter`.
+    pub(crate) web_seed_client: reqwest::Client,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -687,6 +689,41 @@ fn parse_web_seeds<'a>(urls: impl IntoIterator<Item = &'a str>) -> Vec<url::Url>
         .collect()
 }
 
+/// The most web seeds a torrent uses (each one is a connection to its server).
+pub(crate) const MAX_WEB_SEEDS: usize = 8;
+
+/// Of a torrent's web seeds, those `allowed`, one per host, at most [`MAX_WEB_SEEDS`].
+fn usable_web_seeds(urls: Vec<url::Url>, allowed: impl Fn(&url::Url) -> bool) -> Vec<url::Url> {
+    urls.into_iter()
+        .filter(|u| allowed(u))
+        .unique_by(|u| u.host_str().map(str::to_ascii_lowercase))
+        .take(MAX_WEB_SEEDS)
+        .collect()
+}
+
+/// The most redirects a web seed's request follows.
+const WEB_SEED_REDIRECTS: usize = 5;
+
+/// The web seeds' rule for redirects: a few, each to an HTTP(S) address the filter allows.
+fn web_seed_redirects(filter: Option<WebSeedFilter>) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= WEB_SEED_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        let allowed = matches!(url.scheme(), "http" | "https")
+            && filter.as_ref().is_none_or(|allowed| allowed(url));
+        if allowed {
+            attempt.follow()
+        } else {
+            let to = url.to_string();
+            attempt.error(format!(
+                "a redirect to {to}, which isn't allowed for web seeds"
+            ))
+        }
+    })
+}
+
 impl Session {
     /// Create a new session with default options.
     /// The passed in folder will be used as a default unless overridden per torrent.
@@ -885,7 +922,9 @@ impl Session {
                 None => b,
             };
 
-            let reqwest_client = {
+            // `redirect`: the web seeds' client's own rule for redirects, after the session's
+            // configuration (`configure_http_client`).
+            let build_http_client = |redirect: Option<reqwest::redirect::Policy>| {
                 let mut builder = if let Some(proxy_url) = proxy_url {
                     let proxy = reqwest::Proxy::all(proxy_url)
                         .context("error creating socks5 proxy for HTTP")?;
@@ -915,10 +954,17 @@ impl Session {
                     builder = builder.local_address(ip);
                 }
 
-                configure_http(builder.user_agent(&client_name_and_version))
-                    .build()
-                    .context("error building HTTP(S) client")?
+                let mut builder = configure_http(builder.user_agent(&client_name_and_version));
+                if let Some(redirect) = redirect {
+                    builder = builder.redirect(redirect);
+                }
+                builder.build().context("error building HTTP(S) client")
             };
+            let reqwest_client = build_http_client(None)?;
+            // Web seeds: each address a redirect leads to is judged as the web seed's own was
+            // (`web_seed_filter`), so a torrent can't send the session elsewhere through one.
+            let web_seed_client =
+                build_http_client(Some(web_seed_redirects(opts.web_seed_filter.clone())))?;
 
             let stream_connector = Arc::new(
                 StreamConnector::new(StreamConnectorArgs {
@@ -996,6 +1042,7 @@ impl Session {
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
                 reqwest_client,
+                web_seed_client,
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
@@ -1339,6 +1386,12 @@ impl Session {
         self.web_seed_filter
             .as_ref()
             .is_none_or(|allowed| allowed(url))
+    }
+
+    /// The web seeds a torrent will use: those allowed, one per host, at most
+    /// [`MAX_WEB_SEEDS`], in the torrent's order.
+    fn usable_web_seeds(&self, urls: Vec<url::Url>) -> Vec<url::Url> {
+        usable_web_seeds(urls, |u| self.web_seed_allowed(u))
     }
 
     /// Whether an address someone else named may be used ([`SessionOptions::peer_filter`]).
@@ -1743,10 +1796,7 @@ impl Session {
                 info_hash,
                 trackers: trackers.into_iter().collect(),
                 swarm_counts: Default::default(),
-                web_seeds: web_seeds
-                    .into_iter()
-                    .filter(|u| self.web_seed_allowed(u))
-                    .collect(),
+                web_seeds: self.usable_web_seeds(web_seeds),
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,
@@ -2371,5 +2421,41 @@ mod tests {
         assert_eq!(parsed.info_hash, generated_parsed.info_hash);
         assert_eq!(parsed.info, generated_parsed.info);
         assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
+    }
+}
+
+#[cfg(test)]
+mod web_seed_list_tests {
+    use super::{MAX_WEB_SEEDS, usable_web_seeds};
+
+    fn urls(list: &[String]) -> Vec<url::Url> {
+        list.iter().map(|u| url::Url::parse(u).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_torrent_uses_one_web_seed_per_host_and_a_few_at_most() {
+        // 300 addresses on one server, then 20 servers.
+        let mut list: Vec<String> = (0..300)
+            .map(|i| format!("http://files.example/{i}/"))
+            .collect();
+        list.extend((0..20).map(|i| format!("https://mirror{i}.example/pack/")));
+        let used = usable_web_seeds(urls(&list), |_| true);
+        assert_eq!(used.len(), MAX_WEB_SEEDS);
+        assert_eq!(used[0].as_str(), "http://files.example/0/");
+        assert_eq!(used[1].as_str(), "https://mirror0.example/pack/");
+        let hosts: std::collections::HashSet<_> = used.iter().map(|u| u.host_str()).collect();
+        assert_eq!(hosts.len(), used.len());
+    }
+
+    #[test]
+    fn web_seeds_refused_by_the_filter_are_left_out_first() {
+        let list = [
+            "http://127.0.0.1/a".to_owned(),
+            "http://FILES.example/a".to_owned(),
+            "http://files.example:8080/b".to_owned(),
+        ];
+        let used = usable_web_seeds(urls(&list), |u| u.host_str() != Some("127.0.0.1"));
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].as_str(), "http://files.example/a");
     }
 }
