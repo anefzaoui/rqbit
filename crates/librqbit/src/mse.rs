@@ -70,9 +70,13 @@ impl EncryptionPolicy {
 /// The start of a plain BitTorrent handshake: its protocol name's length and the name.
 pub(crate) const PLAIN_HANDSHAKE_START: &[u8; 20] = b"\x13BitTorrent protocol";
 
+/// MSE's own 768-bit prime, as the specification gives it. It shares its first 704 bits with
+/// RFC 2409's first Oakley group but ends differently (`...A63A3621 00000000 00090563`, not
+/// `...A63A3620 FFFFFFFF FFFFFFFF`): with the Oakley prime the shared secrets differ, and every
+/// other client (libtorrent, anacrolix/torrent, ...) waits for a sync hash that never comes.
 const PRIME_HEX: &[u8] = b"FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74\
 020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B5766\
-25E7EC6F44C42E9A63A3620FFFFFFFFFFFFFFFF";
+25E7EC6F44C42E9A63A36210000000000090563";
 const DH_LEN: usize = 96;
 const MAX_PAD: usize = 512;
 const VC: [u8; 8] = [0; 8];
@@ -149,7 +153,11 @@ fn to_dh_bytes(v: &BigUint) -> [u8; DH_LEN] {
 impl DhKey {
     fn new() -> Self {
         // 160 bits, as the specification asks.
-        let private = BigUint::from_bytes_be(&rand::random::<[u8; 20]>());
+        Self::from_private(&rand::random::<[u8; 20]>())
+    }
+
+    fn from_private(private: &[u8; 20]) -> Self {
+        let private = BigUint::from_bytes_be(private);
         let public = BigUint::from(2u32).modpow(&private, &prime());
         DhKey {
             private,
@@ -401,6 +409,28 @@ async fn sync_on(
 /// The connecting side's handshake on a fresh connection, for the torrent `info_hash`.
 /// `allow_plain`: offer plain text after the handshake as well as RC4 (the other side chooses).
 pub(crate) async fn initiate(
+    reader: BoxAsyncReadVectored,
+    writer: BoxAsyncWrite,
+    info_hash: Id20,
+    allow_plain: bool,
+    timeout: Duration,
+) -> anyhow::Result<Negotiated> {
+    initiate_with(
+        DhKey::new(),
+        random_pad(),
+        reader,
+        writer,
+        info_hash,
+        allow_plain,
+        timeout,
+    )
+    .await
+}
+
+/// [`initiate`] with a given key and padding (a test replays a recorded handshake with them).
+async fn initiate_with(
+    dh: DhKey,
+    pad: Vec<u8>,
     mut reader: BoxAsyncReadVectored,
     mut writer: BoxAsyncWrite,
     info_hash: Id20,
@@ -408,9 +438,8 @@ pub(crate) async fn initiate(
     timeout: Duration,
 ) -> anyhow::Result<Negotiated> {
     let fut = async move {
-        let dh = DhKey::new();
         let mut first = dh.public.to_vec();
-        first.extend_from_slice(&random_pad());
+        first.extend_from_slice(&pad);
         writer.write_all(&first).await.context("MSE: writing")?;
 
         let mut yb = [0u8; DH_LEN];
@@ -512,6 +541,31 @@ fn finish(
 /// refused. Returns the torrent's info hash too.
 pub(crate) async fn respond(
     first: [u8; 20],
+    reader: BoxAsyncReadVectored,
+    writer: BoxAsyncWrite,
+    find_info_hash: impl Fn(&[u8; 20]) -> Option<Id20>,
+    require_rc4: bool,
+    timeout: Duration,
+) -> anyhow::Result<(Negotiated, Id20)> {
+    respond_with(
+        DhKey::new,
+        random_pad(),
+        first,
+        reader,
+        writer,
+        find_info_hash,
+        require_rc4,
+        timeout,
+    )
+    .await
+}
+
+/// [`respond`] with a given key and padding (a test replays a recorded handshake with them).
+#[allow(clippy::too_many_arguments)]
+async fn respond_with(
+    make_key: impl FnOnce() -> DhKey + Send + 'static,
+    pad: Vec<u8>,
+    first: [u8; 20],
     mut reader: BoxAsyncReadVectored,
     mut writer: BoxAsyncWrite,
     find_info_hash: impl Fn(&[u8; 20]) -> Option<Id20>,
@@ -528,13 +582,13 @@ pub(crate) async fn respond(
         // The arithmetic on a blocking thread: the task that runs this also answers every
         // other connection coming in.
         let (public, secret) = tokio::task::spawn_blocking(move || {
-            let dh = DhKey::new();
+            let dh = make_key();
             dh.secret(&ya).map(|s| (dh.public, s))
         })
         .await
         .context("MSE: computing the keys")??;
         let mut out = public.to_vec();
-        out.extend_from_slice(&random_pad());
+        out.extend_from_slice(&pad);
         writer.write_all(&out).await.context("MSE: writing")?;
 
         sync_on(&mut reader, &sha1(&[b"req1", &secret]), MAX_PAD + 20).await?;
@@ -824,6 +878,136 @@ mod tests {
         let (a, b) = run(true, false, ih, ih).await;
         assert!(a.unwrap().encrypted);
         assert!(b.unwrap().0.encrypted);
+    }
+
+    /// Two handshakes with a real libtorrent (the library qBittorrent and Deluge use), recorded
+    /// on 127.0.0.1 by a peer that used the fixed private keys below and no padding of its own,
+    /// so the same keys here must give the same bytes. libtorrent's own padding and keys are in
+    /// its bytes. libtorrent went on to valid encrypted BitTorrent messages after each, so the
+    /// recorded peer's bytes are ones libtorrent accepts. Recorder: a Python script against
+    /// libtorrent's Python bindings (libtorrent 2.0.10.0), torrent 5c61b5b5387c82d0b732e4b97bfc61cab596868b.
+    mod libtorrent_recorded {
+        pub const INFO_HASH: &str = "5c61b5b5387c82d0b732e4b97bfc61cab596868b";
+        /// Libtorrent answers: the recorded peer connected with this key.
+        pub mod accepts {
+            pub const PRIVATE_KEY: &str = "0102030405060708090a0b0c0d0e0f1011121314";
+            /// Ya, the step-3 message and the encrypted BitTorrent handshake.
+            pub const TO_LIBTORRENT: &str = "96e112dab29e8c5272accb9b17b26887ce54a144a4e3b697c7d159b7a817e556b0918db2b4c658e02a87f7e5fb14b18a553e084cbf3dad2d30f16596ccb982d406258c61b30c5c1dae2ddc60bdbd48d79896312aad63238c39e1a633821eb693c1fdaca3ead3741b9601acf19e3e402ac9f404c56e74f3ede50abfe576a23dec1cded680cc292fc68db08516727d37092816a6e192962f4de9b7c0f33e24e3a898d6135ba0409ead9b459a87eb7cb6430fda1779a68c102596973efd23e7dd2508c09f27a48f5590e3733a778ca855ea7707e7b9e8859b6f6ccab889";
+            /// Yb with libtorrent's padding, its step-4 message and its encrypted handshake.
+            pub const FROM_LIBTORRENT: &str = "82a4ed6dd1ab75d745bb43c9631d38a19f0ca5ce1ec8ab2203711c4817eac4d86e03f980e556fd4544fd4152ec28d80ce5c1da1b5cc0f7893202aca75516fde9a959b525cd8847c3431360bb0dc938dfa2d516c340b05cf7eefdc58ddcf52e62bbab4b2ae083c50894ab23bd83fd13ff524db2b481a2d7f444ea2e68d41e8c7ac4cd10b4c6c7920d94776ed5f789818608e659658d9ff0f8d665990ed229137918c50cc2c91c3583dbb50a4c377c61a4731c534b3b06f6c649fc70d37e5749868b4bc8ac244d62cbbd1722e6cf2a2144fddc1e3a63afd36f07f83577f0d7f2aaa2dba60c9998d103ca89d918de4a5ee9955a289a97fa95d7390a6bcf6648cb273258bae1ba6bc7f7aa75ca31c634ff342741426022ba68555d9170f6944c1013b8e782bb21fe7c0ab49afd252ea8008b836b24173615c3a9516a24eb9a9d8a0f7e233ff076d1ff0eed0abf91304535d3c020470eafd8e7470efecad86a3aa3dddc0ecd8d5a93af806de09fc89aef8ac39356d23d83fd5fa18b1920c9217682f0064083da7ce80a395f071780484044a8516219bc0d56a6108a753c7464a4590bb7f7c93b5662a1fe9f87ab7c801b4b5a1a92f1cba5138d2502eab9eef17bff3ed82473e1646f235c704622af9b8376cf4baea71c9aa5ca6a9f66471a875f17b749cee063b447767c6d9b0f71ed99b3c9848f6633ef990198fd0e8b84443311e3a2e454ec7b1c783c62759a5a9c70bfc37980843eb62fb068a62310ef563615549547200a79d0aac89c529f5cb183191cc60ffde12ad78ebe4eecd6548fa3304e07ee0a07b199b8f97728d082a977314f31a78e4e7ce65d1937340109312ea1413bc04610cf405eb494cae7cc19c88dcaebdcb3ccac03773516ac31fae7d312ba44859b31365e75b813776d6284d832480993c62df67a6a5b272c9b7f9f72a2f36ed5177741bcc3643c2b00b0269b9425ff389adfc4ca100d5ae69cbc0c0c9629cdfd34bfa8dbfb77257bab22a9c89717178ce64c5102715039b05c47678a075fd11c8d37873ae5bb78a7f445fb0db022aa587e0fb9b9d0f319ce56097faef86da22e70c92881c3a36024c8ef628ec419e8ecb477b44b745659750667cf0b647d11ed15bcfddf66e097503016e47f8f49eeb84138ca8193cf475145097732b26c8d229f680a2aa306e5d3";
+            pub const OUR_HANDSHAKE: &str = "13426974546f7272656e742070726f746f636f6c00000000000000005c61b5b5387c82d0b732e4b97bfc61cab596868b2d5243303030312d7265636f7264657230303031";
+            pub const LIBTORRENT_HANDSHAKE: &str = "13426974546f7272656e742070726f746f636f6c00000000001000055c61b5b5387c82d0b732e4b97bfc61cab596868b2d4c54323041302d3272507562465779297e6541";
+        }
+        /// Libtorrent connects: the recorded peer answered with this key.
+        pub mod connects {
+            pub const PRIVATE_KEY: &str = "65666768696a6b6c6d6e6f707172737475767778";
+            /// Ya with libtorrent's padding, the step-3 message and its handshake as IA.
+            pub const FROM_LIBTORRENT: &str = "e4023b0d18f32671d3da35a78d4e36589ce48973b6a88a3c84c36005cc22acdd68ba0ae9d0d92cec0df7411b8c9721654b47c406c4e45f6360052ad12b0455f4a18d3c868a34782806dd6c0719edcc4de19c78db67780da0cc913b6693d8794d2185f4260d787e5b564a5b3d8838085e5a79f511425133914f2baac198549984e7e85ef83ab700cbde7b3d455554bd9c9927f3efc9bad9b03e4315f2f8d17f30e0d267cb77511a4ad86f3eeea9956fe2fdfaeebe2e36bbc787a9fa8e3f5512faffec6cf7cc2b6405810bf8de5a2b2e3aa598ab24eeaa37efc378853f7ee1f472d8ca81715b2b5c6bcf6914e1f4b3745114e934fa57278f5c21c01feecc0a85d7003969eb7f7bc9cd7d2513ada439b2741cbb66a9fafdf5725f7c983a022333ac185d09b72f78458b3f31976e94630123f1f4986752fa4742b5c2ed6b64f176f0ea843b689b51da1bd267c4cabeca58733ebc999c02dc93413e54bf5923e7d2ebeaa08865382def4427fae786aa543552c6f533c0f39bdbebf9d42ded1d2fff32c5017b50ff3e7854d74dc47ce574e66080839212538a75c24d15b32fa16c4ad75d8656422d9e5fd7f1d9b3b28a4862abe0d8a0fbc91dbe8b481f9005bd79d9a859a1e4713ac9be81943bf37458814bc0fa09a7c2eff40030fb92f6b2116e6d302308f9ef4b27eeb06297d6078e4c0252cd966536c809d6de3b3c6693144faf2a7af2052d19134845d00081abcc4d3dcdc240521c73b13eac353c4a543e6bf983ccf84e4a9d9ab750b8dc831e8107ede65e7ef671cf213b87b58b21f0870fb2630e1c93fca72dd41998bd9b32d8900937fd400cd7f7c6c2533c498131c497f6ae23152c";
+            /// Yb, the step-4 message and the encrypted BitTorrent handshake.
+            pub const TO_LIBTORRENT: &str = "d32ae8cedd0de9ca4fe67e35626bb8c7cdb0966727d899f6a62fdb2b68817f9ddc4b684e3eb34030b8dba4e028b7cff3264020340cb4eab61923cdc4e4216ba873368d83f0a38e497f1f6b4e3d2012eb91a3ee6056f966f9eae732089b6fa46efd317876dc55d848ee85781f496c098863eeee98c9e4216ae202da3bb013e8cf5f68dd778b8a0f325c47eabbd5729543f9348bbeaea4109965a7eec7d9ae373b68719b6d3b50ed464bfeb6eb77b7b6d00ca6";
+            pub const OUR_HANDSHAKE: &str = "13426974546f7272656e742070726f746f636f6c00000000000000005c61b5b5387c82d0b732e4b97bfc61cab596868b2d5243303030312d7265636f7264657230303031";
+            pub const LIBTORRENT_HANDSHAKE: &str = "13426974546f7272656e742070726f746f636f6c00000000001000055c61b5b5387c82d0b732e4b97bfc61cab596868b2d4c54323041302d5f6f2e737163785770214e52";
+        }
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        hex::decode(s).unwrap()
+    }
+
+    fn key_of(s: &str) -> [u8; 20] {
+        unhex(s).try_into().unwrap()
+    }
+
+    /// Reads `want.len()` bytes and says where they first differ from `want`.
+    async fn expect_bytes(reader: &mut BoxAsyncReadVectored, what: &str, want: &[u8]) {
+        let mut got = vec![0u8; want.len()];
+        reader
+            .read_exact(&mut got)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
+            panic!(
+                "{what}: byte {i} of {} differs: sent {}, libtorrent's transcript has {}",
+                want.len(),
+                hex::encode(&got[i..(i + 16).min(got.len())]),
+                hex::encode(&want[i..(i + 16).min(want.len())]),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connecting_to_libtorrent_sends_what_it_accepted() {
+        use libtorrent_recorded::{INFO_HASH, accepts as t};
+        let info_hash: Id20 = INFO_HASH.parse().unwrap();
+        let to_lt = unhex(t::TO_LIBTORRENT);
+        let from_lt = unhex(t::FROM_LIBTORRENT);
+        let ((ar, aw), (mut br, mut bw)) = pipe();
+
+        let peer = async move {
+            expect_bytes(&mut br, "Ya", &to_lt[..DH_LEN]).await;
+            bw.write_all(&from_lt).await.unwrap();
+            expect_bytes(&mut br, "the rest", &to_lt[DH_LEN..]).await;
+            (br, bw)
+        };
+        let ours = async move {
+            let mut n = initiate_with(
+                DhKey::from_private(&key_of(t::PRIVATE_KEY)),
+                Vec::new(),
+                ar,
+                aw,
+                info_hash,
+                false,
+                T,
+            )
+            .await
+            .expect("handshake with libtorrent's recorded answer");
+            assert!(n.encrypted);
+            n.writer.write_all(&unhex(t::OUR_HANDSHAKE)).await.unwrap();
+            let mut theirs = vec![0u8; 68];
+            n.reader.read_exact(&mut theirs).await.unwrap();
+            assert_eq!(hex::encode(&theirs), t::LIBTORRENT_HANDSHAKE);
+            n
+        };
+        let (_n, _peer) = tokio::join!(ours, peer);
+    }
+
+    #[tokio::test]
+    async fn libtorrent_connecting_is_answered_as_it_accepted() {
+        use libtorrent_recorded::{INFO_HASH, connects as t};
+        let info_hash: Id20 = INFO_HASH.parse().unwrap();
+        let to_lt = unhex(t::TO_LIBTORRENT);
+        let from_lt = unhex(t::FROM_LIBTORRENT);
+        let ((mut ar, mut aw), (br, bw)) = pipe();
+
+        let peer = async move {
+            aw.write_all(&from_lt[20..]).await.unwrap();
+            expect_bytes(&mut ar, "Yb and the answer", &to_lt).await;
+            (ar, aw)
+        };
+        let key = key_of(t::PRIVATE_KEY);
+        let ours = async move {
+            let first: [u8; 20] = unhex(t::FROM_LIBTORRENT)[..20].try_into().unwrap();
+            let (mut n, found) = respond_with(
+                move || DhKey::from_private(&key),
+                Vec::new(),
+                first,
+                br,
+                bw,
+                |r| (*r == req2_of(&info_hash)).then_some(info_hash),
+                true,
+                T,
+            )
+            .await
+            .expect("answering libtorrent's recorded handshake");
+            assert_eq!(found, info_hash);
+            assert!(n.encrypted);
+            let mut theirs = vec![0u8; 68];
+            n.reader.read_exact(&mut theirs).await.unwrap();
+            assert_eq!(hex::encode(&theirs), t::LIBTORRENT_HANDSHAKE);
+            n.writer.write_all(&unhex(t::OUR_HANDSHAKE)).await.unwrap();
+            n
+        };
+        let (_n, _peer) = tokio::join!(ours, peer);
     }
 
     #[test]
