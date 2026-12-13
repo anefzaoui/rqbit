@@ -185,6 +185,8 @@ pub struct ManagedTorrentShared {
     pub info_hash: Id20,
     pub(crate) spawner: BlockingSpawner,
     pub trackers: HashSet<url::Url>,
+    /// Web seeds (BEP 19) the session allowed ([`crate::SessionOptions::web_seed_filter`]).
+    pub web_seeds: Vec<url::Url>,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,

@@ -66,9 +66,108 @@ pub struct TorrentMetaV1<BufType> {
     pub publisher_url: Option<BufType>,
     #[serde(rename = "creation date", skip_serializing_if = "Option::is_none")]
     pub creation_date: Option<usize>,
+    /// Web seeds (`url-list`, BEP 19): HTTP(S) addresses holding the torrent's files. One
+    /// address or a list; anything else (or an empty address) is left out.
+    #[serde(
+        rename = "url-list",
+        default,
+        deserialize_with = "url_list::deserialize",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub url_list: Vec<String>,
 
     #[serde(skip)]
     pub info_hash: Id20,
+}
+
+mod url_list {
+    use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
+
+    struct UrlList;
+
+    fn text(v: &[u8]) -> Option<String> {
+        std::str::from_utf8(v)
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// One element of the list: an address, or something else that is skipped.
+    struct Item(Option<String>);
+
+    impl<'de> serde::Deserialize<'de> for Item {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct ItemVisitor;
+            impl<'de> Visitor<'de> for ItemVisitor {
+                type Value = Item;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an address")
+                }
+                fn visit_bytes<E>(self, v: &[u8]) -> Result<Item, E> {
+                    Ok(Item(text(v)))
+                }
+                fn visit_str<E>(self, v: &str) -> Result<Item, E> {
+                    Ok(Item(text(v.as_bytes())))
+                }
+                fn visit_i64<E>(self, _: i64) -> Result<Item, E> {
+                    Ok(Item(None))
+                }
+                fn visit_u64<E>(self, _: u64) -> Result<Item, E> {
+                    Ok(Item(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Item, A::Error> {
+                    while a.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(Item(None))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut a: A,
+                ) -> Result<Item, A::Error> {
+                    while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(Item(None))
+                }
+            }
+            d.deserialize_any(ItemVisitor)
+        }
+    }
+
+    impl<'de> Visitor<'de> for UrlList {
+        type Value = Vec<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an address or a list of addresses")
+        }
+        fn visit_bytes<E>(self, v: &[u8]) -> Result<Vec<String>, E> {
+            Ok(text(v).into_iter().collect())
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Vec<String>, E> {
+            Ok(text(v.as_bytes()).into_iter().collect())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Vec<String>, E> {
+            Ok(Vec::new())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Vec<String>, E> {
+            Ok(Vec::new())
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Vec<String>, A::Error> {
+            let mut out = Vec::new();
+            while let Some(Item(v)) = a.next_element::<Item>()? {
+                out.extend(v);
+            }
+            Ok(out)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut a: A,
+        ) -> Result<Vec<String>, A::Error> {
+            while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(Vec::new())
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        d.deserialize_any(UrlList)
+    }
 }
 
 impl<BufType> TorrentMetaV1<BufType> {
@@ -513,7 +612,7 @@ impl<BufType: AsRef<[u8]>> TorrentMetaV1Info<BufType> {
 
     /// `name.utf-8` when it says something, else `name`: an empty `name.utf-8` (as for an
     /// empty `path.utf-8`, see [`TorrentMetaV1File::raw_path`]) doesn't hide the name.
-    fn raw_name(&self) -> Option<&BufType> {
+    pub fn raw_name(&self) -> Option<&BufType> {
         self.name_utf8
             .as_ref()
             .filter(|n| !n.as_ref().is_empty())
@@ -652,6 +751,7 @@ where
             publisher: self.publisher.clone_to_owned(within_buffer),
             publisher_url: self.publisher_url.clone_to_owned(within_buffer),
             creation_date: self.creation_date,
+            url_list: self.url_list.clone(),
             info_hash: self.info_hash,
         }
     }
@@ -847,6 +947,35 @@ mod tests {
             info(&[(&[b"a/b"], 1), (&[b"a_b"], 1)]).validate(),
             Err(Error::BadTorrentDuplicateFilenames)
         ));
+    }
+
+    fn with_url_list(url_list: &[u8]) -> Vec<u8> {
+        let mut t =
+            b"d4:infod6:lengthi1e4:name1:a12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae"
+                .to_vec();
+        t.extend_from_slice(b"8:url-list");
+        t.extend_from_slice(url_list);
+        t.push(b'e');
+        t
+    }
+
+    #[test]
+    fn test_url_list_one_address_a_list_or_neither() {
+        let read = |v: &[u8]| {
+            from_bytes::<TorrentMetaV1<ByteBuf>>(&with_url_list(v))
+                .unwrap()
+                .url_list
+        };
+        assert_eq!(read(b"14:http://a/b.iso"), vec!["http://a/b.iso"]);
+        assert_eq!(
+            read(b"l9:http://a/0:i3e9:http://b/e"),
+            vec!["http://a/", "http://b/"]
+        );
+        assert_eq!(read(b"0:"), Vec::<String>::new());
+        assert_eq!(read(b"i5e"), Vec::<String>::new());
+        assert_eq!(read(b"d1:ai1ee"), Vec::<String>::new());
+        let none = from_bytes::<TorrentMetaV1<ByteBuf>>(TORRENT_BYTES).unwrap();
+        assert!(none.url_list.is_empty());
     }
 
     #[test]

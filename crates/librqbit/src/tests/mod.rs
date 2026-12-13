@@ -10,6 +10,7 @@ mod e2e_pause_bitv;
 mod e2e_pause_during_check;
 mod e2e_release_files;
 mod e2e_stream;
+mod e2e_web_seed;
 mod fake_peer;
 mod http_client_hook;
 mod peer_filter;

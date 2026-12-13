@@ -11,6 +11,8 @@ pub struct Magnet {
     pub trackers: Vec<String>,
     pub name: Option<String>,
     select_only: Option<Vec<usize>>,
+    /// Web seeds (`ws=`, BEP 19): HTTP(S) addresses holding the torrent's files.
+    pub web_seeds: Vec<String>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -38,6 +40,7 @@ impl Magnet {
             trackers,
             name: None,
             select_only,
+            web_seeds: Vec::new(),
         }
     }
 
@@ -56,6 +59,7 @@ impl Magnet {
             trackers,
             name: None,
             select_only,
+            web_seeds: Vec::new(),
         })
     }
 
@@ -73,6 +77,7 @@ impl Magnet {
                 name: None,
                 trackers: vec![],
                 select_only: None,
+                web_seeds: vec![],
             });
         }
         let url = url::Url::parse(url).context("magnet link must be a valid URL")?;
@@ -84,6 +89,7 @@ impl Magnet {
         let mut id32: Option<Id32> = None;
         let mut name: Option<String> = None;
         let mut trackers = Vec::<String>::new();
+        let mut web_seeds = Vec::<String>::new();
         let mut files = Vec::<usize>::new();
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
@@ -101,6 +107,7 @@ impl Magnet {
                     }
                 }
                 "tr" => trackers.push(value.into()),
+                "ws" if !value.is_empty() => web_seeds.push(value.into()),
                 "dn" if !value.is_empty() => name = Some(value.into_owned()),
                 "dn" => {}
                 "so" => {
@@ -137,6 +144,7 @@ impl Magnet {
                 trackers,
                 name,
                 select_only: if files.is_empty() { None } else { Some(files) },
+                web_seeds,
             }),
             false => {
                 anyhow::bail!("did not find infohash")
@@ -172,6 +180,14 @@ impl std::fmt::Display for Magnet {
             write_ampersand(f)?;
             write!(f, "tr={tracker}")?;
         }
+        for ws in self.web_seeds.iter() {
+            write_ampersand(f)?;
+            write!(
+                f,
+                "ws={}",
+                url::form_urlencoded::byte_serialize(ws.as_bytes()).collect::<String>()
+            )?;
+        }
         if let Some(select_only) = &self.select_only
             && !select_only.is_empty()
         {
@@ -195,6 +211,20 @@ mod tests {
     use crate::Id20;
 
     use super::Magnet;
+
+    #[test]
+    fn test_web_seeds_are_read_from_ws() {
+        let m = Magnet::parse(
+            "magnet:?xt=urn:btih:a621779b5e3d486e127c3efbca9b6f8d135f52e5&ws=http%3A%2F%2F127.0.0.1%3A8080%2Ffiles%2F&ws=&ws=https://example.org/a.iso",
+        )
+        .unwrap();
+        assert_eq!(
+            m.web_seeds,
+            vec!["http://127.0.0.1:8080/files/", "https://example.org/a.iso"]
+        );
+        let again = Magnet::parse(&m.to_string()).unwrap();
+        assert_eq!(again.web_seeds, m.web_seeds);
+    }
 
     #[test]
     fn test_parse_magnet_as_url() {

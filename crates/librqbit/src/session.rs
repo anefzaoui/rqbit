@@ -117,7 +117,7 @@ pub struct Session {
     listen_addr: Option<SocketAddr>,
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
-    reqwest_client: reqwest::Client,
+    pub(crate) reqwest_client: reqwest::Client,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -141,6 +141,7 @@ pub struct Session {
     pub blocklist: IpRanges,
     pub allowlist: Option<IpRanges>,
     peer_filter: Option<PeerFilter>,
+    web_seed_filter: Option<WebSeedFilter>,
 
     // Monitoring / tracing / logging
     pub(crate) stats: Arc<SessionStats>,
@@ -459,6 +460,9 @@ pub type ConfigureHttpClient =
 /// [`SessionOptions::peer_filter`]).
 pub type PeerFilter = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
 
+/// Whether a web seed's address may be used ([`SessionOptions::web_seed_filter`]).
+pub type WebSeedFilter = Arc<dyn Fn(&url::Url) -> bool + Send + Sync>;
+
 pub struct SessionOptions {
     /// DHT configuration. Set to None to disable DHT entirely.
     /// Defaults to DHT enabled with persistence.
@@ -532,6 +536,13 @@ pub struct SessionOptions {
 
     /// Force IPv4 only.
     pub ipv4_only: bool,
+
+    /// Asked about every web seed (BEP 19: a torrent's `url-list`, a magnet's `ws=`) before
+    /// it is used. The pieces are fetched with the session's HTTP client
+    /// (`configure_http_client`) and checked against their hashes like any peer's. For a
+    /// client that must not be made to fetch from the network it sits in. None: every HTTP(S)
+    /// address is used.
+    pub web_seed_filter: Option<WebSeedFilter>,
 
     /// Protocol encryption (MSE/PE) for peer connections over TCP and uTP, both ways; see
     /// [`crate::EncryptionPolicy`]. Changed while the session runs with
@@ -611,6 +622,7 @@ impl Default for SessionOptions {
             disable_local_service_discovery: false,
             ipv4_only: false,
             encryption: Default::default(),
+            web_seed_filter: None,
             client_name_and_version: None,
             configure_http_client: None,
             peer_filter: None,
@@ -621,13 +633,19 @@ impl Default for SessionOptions {
     }
 }
 
-fn torrent_file_from_info_bytes(info_bytes: &[u8], trackers: &[url::Url]) -> anyhow::Result<Bytes> {
+fn torrent_file_from_info_bytes(
+    info_bytes: &[u8],
+    trackers: &[url::Url],
+    web_seeds: &[url::Url],
+) -> anyhow::Result<Bytes> {
     #[derive(Serialize)]
     struct Tmp<'a> {
         announce: &'a str,
         #[serde(rename = "announce-list")]
         announce_list: &'a [&'a [url::Url]],
         info: bencode::raw_value::RawValue<&'a [u8]>,
+        #[serde(rename = "url-list", skip_serializing_if = "<[_]>::is_empty")]
+        url_list: &'a [url::Url],
     }
 
     let mut w = Vec::new();
@@ -635,6 +653,7 @@ fn torrent_file_from_info_bytes(info_bytes: &[u8], trackers: &[url::Url]) -> any
         info: bencode::raw_value::RawValue(info_bytes),
         announce: trackers.first().map(|s| s.as_str()).unwrap_or(""),
         announce_list: &[trackers],
+        url_list: web_seeds,
     };
     bencode_serialize_to_writer(&v, &mut w)?;
     Ok(w.into())
@@ -655,7 +674,17 @@ struct InternalAddResult {
     info_hash: Id20,
     metadata: Option<TorrentMetadata>,
     trackers: Vec<url::Url>,
+    web_seeds: Vec<url::Url>,
     name: Option<String>,
+}
+
+/// The web seeds' addresses (BEP 19) a torrent or magnet names, those that are HTTP(S).
+fn parse_web_seeds<'a>(urls: impl IntoIterator<Item = &'a str>) -> Vec<url::Url> {
+    urls.into_iter()
+        .filter_map(|u| url::Url::parse(u).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .unique()
+        .collect()
 }
 
 impl Session {
@@ -980,6 +1009,7 @@ impl Session {
                 disable_trackers: opts.disable_trackers,
                 peer_limit: opts.peer_limit,
                 peer_filter: opts.peer_filter,
+                web_seed_filter: opts.web_seed_filter,
                 client_name_and_version,
 
                 #[cfg(feature = "disable-upload")]
@@ -1304,6 +1334,13 @@ impl Session {
         self.dht.as_ref()
     }
 
+    /// Whether a web seed's address may be used ([`SessionOptions::web_seed_filter`]).
+    pub(crate) fn web_seed_allowed(&self, url: &url::Url) -> bool {
+        self.web_seed_filter
+            .as_ref()
+            .is_none_or(|allowed| allowed(url))
+    }
+
     /// Whether an address someone else named may be used ([`SessionOptions::peer_filter`]).
     pub(crate) fn peer_allowed(&self, addr: SocketAddr) -> bool {
         self.peer_filter
@@ -1449,6 +1486,7 @@ impl Session {
                             .into_iter()
                             .filter_map(|t| url::Url::parse(&t).ok())
                             .collect(),
+                        web_seeds: parse_web_seeds(magnet.web_seeds.iter().map(String::as_str)),
                         metadata: None,
                         name: magnet.name,
                     }
@@ -1489,6 +1527,9 @@ impl Session {
 
                     InternalAddResult {
                         info_hash: torrent.meta.info_hash,
+                        web_seeds: parse_web_seeds(
+                            torrent.meta.url_list.iter().map(String::as_str),
+                        ),
                         metadata: Some(TorrentMetadata::new(
                             torrent.meta.info.data.validate()?,
                             torrent.torrent_bytes,
@@ -1561,6 +1602,7 @@ impl Session {
             info_hash,
             metadata,
             trackers,
+            web_seeds,
             name,
         } = add_res;
 
@@ -1598,6 +1640,7 @@ impl Session {
                             info_hash,
                             peer_rx,
                             &trackers,
+                            &web_seeds,
                             opts.peer_opts,
                             opts.metadata_progress.clone(),
                         )
@@ -1699,6 +1742,10 @@ impl Session {
                 span,
                 info_hash,
                 trackers: trackers.into_iter().collect(),
+                web_seeds: web_seeds
+                    .into_iter()
+                    .filter(|u| self.web_seed_allowed(u))
+                    .collect(),
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,
@@ -2028,6 +2075,7 @@ impl Session {
         info_hash: Id20,
         peer_rx: PeerStream,
         trackers: &[url::Url],
+        web_seeds: &[url::Url],
         peer_opts: Option<PeerConnectionOptions>,
         progress: Option<Arc<MetadataProgress>>,
     ) -> anyhow::Result<ResolveMagnetResult> {
@@ -2070,7 +2118,7 @@ impl Session {
                 Ok(ResolveMagnetResult {
                     metadata: TorrentMetadata::new(
                         info,
-                        torrent_file_from_info_bytes(info_bytes.as_ref(), trackers)?,
+                        torrent_file_from_info_bytes(info_bytes.as_ref(), trackers, web_seeds)?,
                         info_bytes.0,
                     )?,
                     peer_rx: rx,
@@ -2299,7 +2347,8 @@ mod tests {
         let parsed_trackers = get_trackers(&parsed);
 
         let generated_torrent =
-            torrent_file_from_info_bytes(parsed.info.raw_bytes.as_ref(), &parsed_trackers).unwrap();
+            torrent_file_from_info_bytes(parsed.info.raw_bytes.as_ref(), &parsed_trackers, &[])
+                .unwrap();
         let generated_parsed = torrent_from_bytes(generated_torrent.as_ref()).unwrap();
         assert_eq!(parsed.info_hash, generated_parsed.info_hash);
         assert_eq!(parsed.info, generated_parsed.info);
